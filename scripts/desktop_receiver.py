@@ -32,6 +32,7 @@ from dialogue_coordinator import DEFAULT_MODEL_CONFIG, DialogueCoordinator
 from dialogue_protocol import strict_object, validate as validate_dialogue
 from model_boundary import MODELS, Config, ModelError, MockProvider
 from openai_model import OpenAIProvider
+from plugin_delivery import DeliveryError, inspect_candidate, publish_candidate
 from receiver_inbox import Inbox
 from task_runtime import DEFAULT_STORE as DEFAULT_TASK_STORE, TaskStore
 from receiver_storage import ReceiverStorage, StorageError
@@ -130,6 +131,7 @@ class Receiver:
         self.storage = storage
         self.fingerprint = fingerprint
         self.message_store = inbox
+        self.task_store = task_store
         self.dialogue = DialogueCoordinator(inbox, provider, config=model_config, spec_store=spec_store,
                                             task_store=task_store,
                                             task_max_cost_micros=task_max_cost_micros)
@@ -328,13 +330,39 @@ class Receiver:
 
     def list_devices(self) -> list[dict]:
         with self.lock:
-            latest = {item["deviceId"]: item for item in self.devices.values()}
+            latest = {item["deviceId"]: (key, item) for key, item in self.devices.items()}
             return [
                 {**{key: record[key] for key in ("deviceId", "deviceName", "credentialExpiresAt")},
+                 "credentialId": credential_id,
                  "status": "revoked" if "revokedAt" in record else
                  "expired" if date(record["credentialExpiresAt"]) <= now() else "paired"}
-                for record in latest.values()
+                for credential_id, record in latest.values()
             ]
+
+    def _delivery_pairing_expiry(self, request: dict, offered_at: datetime) -> datetime:
+        if request["sourceFingerprint"] != self.fingerprint:
+            raise DeliveryError("DELIVERY_BINDING_MISMATCH")
+        record = self.devices.get(request["credentialId"])
+        if record is None or record["deviceId"] != request["deviceId"]:
+            raise DeliveryError("AUTH_REQUIRED")
+        if "revokedAt" in record:
+            raise DeliveryError("DEVICE_REVOKED")
+        expiry = date(record["credentialExpiresAt"])
+        if expiry <= offered_at:
+            raise DeliveryError("AUTH_REQUIRED")
+        return expiry
+
+    def publish_delivery(self, request: dict) -> dict:
+        if self.task_store is None:
+            raise DeliveryError("BUILD_NOT_AVAILABLE")
+        with self.lock:
+            # Pairing rotation and revocation use this same lock.
+            return publish_candidate(self.task_store, request, self._delivery_pairing_expiry, clock=now)
+
+    def show_delivery(self, delivery_id: str) -> dict:
+        if self.task_store is None:
+            raise DeliveryError("DELIVERY_NOT_FOUND")
+        return inspect_candidate(self.task_store, delivery_id, now=now())
 
     def inbox(self) -> list[dict]:
         with self.lock:
@@ -565,6 +593,26 @@ def display(value: dict | list) -> None:
     print("".join(char if char.isprintable() else json.dumps(char)[1:-1] for char in line), flush=True)
 
 
+def publish_from_console(receiver: Receiver, request_id: str, project_id: str, device_id: str,
+                         credential_id: str, task_id: str, build_id: str, package_sha256: str) -> dict:
+    if not UUID.fullmatch(request_id):
+        raise ProtocolError("INVALID_REQUEST")
+    try:
+        if not re.fullmatch(r"[0-9]{1,16}", build_id):
+            raise ProtocolError("INVALID_REQUEST")
+        return receiver.publish_delivery({
+            "deliveryVersion": 1, "type": "delivery.publish", "requestId": request_id,
+            "sourceFingerprint": receiver.fingerprint, "projectId": project_id, "deviceId": device_id,
+            "credentialId": credential_id, "taskId": task_id, "buildId": int(build_id),
+            "packageSha256": package_sha256,
+        })
+    except (DeliveryError, ProtocolError) as error:
+        code = error.code
+    except (OSError, sqlite3.Error):
+        code = "INTERNAL_ERROR"
+    return {"deliveryVersion": 1, "type": "delivery.error", "requestId": request_id, "code": code}
+
+
 def console(server: ReceiverServer) -> None:
     receiver = server.receiver
     host, port = server.server_address
@@ -589,6 +637,11 @@ def console(server: ReceiverServer) -> None:
                 case ["revoke", device_id, *reason] if len(reason) <= 1:
                     receiver.revoke(device_id, reason[0] if reason else "user_requested")
                     display({"deviceId": device_id, "status": "revoked"})
+                case ["delivery", "publish", request_id, project_id, device_id, credential_id, task_id, build_id, sha256]:
+                    display(publish_from_console(receiver, request_id, project_id, device_id,
+                                                 credential_id, task_id, build_id, sha256))
+                case ["delivery", "show", delivery_id]:
+                    display(receiver.show_delivery(delivery_id))
                 case ["inbox"]:
                     display(receiver.inbox())
                 case ["inbox", "clear", "CONFIRM"]:
@@ -607,13 +660,15 @@ def console(server: ReceiverServer) -> None:
                 case ["help"]:
                     display({"commands": ["status", "pair", "pending", "approve REQUEST_ID",
                                           "reject REQUEST_ID", "devices", "revoke DEVICE_ID [REASON]",
+                                          "delivery publish REQUEST_ID PROJECT_ID DEVICE_ID CREDENTIAL_ID TASK_ID BUILD_ID PACKAGE_SHA256",
+                                          "delivery show DELIVERY_ID",
                                           "inbox", "inbox clear CONFIRM", "model ledger PROJECT_ID",
                                           "model reconcile REQUEST_ID CHARGE_NANO_USD INPUT OUTPUT CACHED", "stop"]})
                 case []:
                     continue
                 case _:
                     display({"error": "UNKNOWN_COMMAND"})
-        except (ProtocolError, ModelError) as error:
+        except (ProtocolError, ModelError, DeliveryError) as error:
             display({"error": error.code})
         except (OSError, sqlite3.Error):
             display({"error": "INTERNAL_ERROR"})

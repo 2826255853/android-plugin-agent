@@ -134,6 +134,13 @@ class TaskStore:
                     task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id),
                     UNIQUE(project_id, spec_version)
                 );
+                CREATE TABLE IF NOT EXISTS candidate_deliveries (
+                    id TEXT PRIMARY KEY, request_id TEXT NOT NULL UNIQUE, request_json TEXT NOT NULL,
+                    build_id INTEGER NOT NULL REFERENCES builds(seq),
+                    receipt_json TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK(status IN ('offered', 'expired', 'revoked')),
+                    state_at TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS project_model_budgets (
                     project_id TEXT PRIMARY KEY, max_cost_micros INTEGER NOT NULL
                 );

@@ -1,8 +1,4 @@
-"""Explicit local package handoff; never installs or grants publication status.
-
-The task store is the trusted source. A copied receipt alone is not proof of
-origin, and transport success is not Android import or device acceptance.
-"""
+"""Local package handoff and candidate publication from trusted task snapshots."""
 
 from __future__ import annotations
 
@@ -12,16 +8,20 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import uuid
 import zipfile
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
-from plugin_generation import TEMPLATE_VERSION, GenerationError, run_static_tests
+import delivery_protocol
+from message_protocol import ProtocolError, UUID
+from plugin_generation import INTERACTION_PASS, TEMPLATE_VERSION, GenerationError, run_static_tests
 from plugin_package import MAX_ZIP_BYTES, PackageError, validate_package
-from task_runtime import DEFAULT_STORE, FILE_BYTES, TaskError, TaskStore, digest, encoded, no_links
+from task_runtime import DEFAULT_STORE, FILE_BYTES, TASK_ID, TaskError, TaskStore, digest, encoded, no_links
 
 
 class DeliveryError(ValueError):
@@ -56,24 +56,29 @@ def candidate(store: TaskStore, task_id: str) -> tuple[dict[str, Any], bytes]:
                 "BUILD_BINDING_MISMATCH")
         require(report.get("artifact", {}).get("sha256") == digest(payload)
                 and report["artifact"].get("sizeBytes") == len(payload), "PACKAGE_HASH_MISMATCH")
-        manifest = validate_package(payload, "org.generated." + task["project_id"])
-        with zipfile.ZipFile(io.BytesIO(payload)) as archive:
-            files = {name: archive.read(name) for name in archive.namelist()}
-        hashes = {name: digest(raw) for name, raw in sorted(files.items())}
-        require(report.get("files") == hashes and report.get("sourceSha256") == digest(encoded(hashes)),
-                "BUILD_BINDING_MISMATCH")
-        require(report.get("checks") == run_static_tests(files, spec), "BUILD_CHECKS_MISMATCH")
+        manifest, manifest_hash = _checked_package(payload, report, spec)
         receipt = {
             "deliveryVersion": 1, "purpose": "local-development-import", "deliverable": False,
             "taskId": task_id, "projectId": task["project_id"], "buildId": row["seq"],
             "specVersion": task["spec_version"], "specSha256": task["spec_sha256"],
             "templateVersion": report["templateVersion"], "checks": report["checks"],
             "pluginId": manifest["id"], "pluginName": manifest["name"], "pluginVersion": manifest["version"],
-            "manifestSha256": digest(files["manifest.json"]),
+            "manifestSha256": manifest_hash,
             "packageFile": f"{manifest['id']}-{manifest['version']}.zip",
             "packageSha256": digest(payload), "sizeBytes": len(payload),
         }
         return receipt, payload
+
+
+def _checked_package(payload: bytes, report: dict, spec: dict) -> tuple[dict, str]:
+    manifest = validate_package(payload, "org.generated." + spec["projectId"])
+    with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+        files = {name: archive.read(name) for name in archive.namelist()}
+    hashes = {name: digest(raw) for name, raw in files.items()}
+    require(report.get("files") == hashes and report.get("sourceSha256") == digest(encoded(hashes)),
+            "BUILD_BINDING_MISMATCH")
+    require(report.get("checks") == run_static_tests(files, spec), "BUILD_CHECKS_MISMATCH")
+    return manifest, hashes["manifest.json"]
 
 
 def _bounded_read(path: Path, maximum: int) -> bytes:
@@ -119,72 +124,220 @@ def export_delivery(store: TaskStore, task_id: str, directory: Path) -> dict[str
     return receipt
 
 
-def artifact_record(store: TaskStore, package_sha256: str) -> dict[str, Any]:
+def _artifact_snapshot(
+    db: sqlite3.Connection, package_sha256: str, *, build_id: int | None = None, task_id: str | None = None,
+) -> tuple[dict, bytes, dict]:
     require(re.fullmatch(r"[0-9a-f]{64}", package_sha256) is not None, "INVALID_PACKAGE_HASH")
-    matches = []
+    match = None
+    conditions = ["b.package IS NOT NULL"]
+    parameters = []
+    if build_id is not None:
+        conditions.append("b.seq = ?")
+        parameters.append(build_id)
+    if task_id is not None:
+        require(TASK_ID.fullmatch(task_id), "INVALID_TASK_ID")
+        conditions.append("t.id = ?")
+        parameters.append(task_id)
+    rows = db.execute(
+        "SELECT b.seq, b.report_json, b.package, t.id, t.project_id, t.spec_version, t.spec_sha256,"
+        " t.spec_json, t.status FROM builds b JOIN tasks t ON t.id = b.task_id WHERE "
+        + " AND ".join(conditions) + " ORDER BY b.seq", parameters,
+    )
+    for row in rows:
+        payload = bytes(row["package"])
+        if digest(payload) != package_sha256:
+            require(build_id is None, "PACKAGE_HASH_MISMATCH")
+            continue
+        report = json.loads(row["report_json"])
+        spec = json.loads(row["spec_json"])
+        require(build_id is None or row["status"] == "built", "BUILD_NOT_AVAILABLE")
+        require(report.get("ok") is True and report.get("status") == "built"
+                and report.get("deliverable") is False
+                and report.get("artifact", {}).get("sha256") == package_sha256
+                and report.get("specSha256") == row["spec_sha256"] == digest(encoded(spec))
+                and report.get("specVersion") == row["spec_version"] == spec.get("version")
+                and report.get("taskId") == row["id"]
+                and spec.get("projectId") == row["project_id"], "BUILD_BINDING_MISMATCH")
+        require(match is None, "ARTIFACT_HASH_AMBIGUOUS")
+        record = {
+            "packageSha256": package_sha256,
+            "sizeBytes": len(payload),
+            "status": "built",
+            "deliverable": False,
+            "taskId": row["id"],
+            "projectId": row["project_id"],
+            "confirmationEventId": report.get("confirmationEventId"),
+            "specVersion": row["spec_version"],
+            "specSha256": row["spec_sha256"],
+            "templateVersion": report.get("templateVersion"),
+            "model": report.get("model"),
+            "sourceSha256": report.get("sourceSha256"),
+            "sourceRevision": report.get("sourceRevision", []),
+            "checks": report.get("checks", []),
+            "isolatedChecks": report.get("isolatedChecks", {}),
+            "modelAccounting": report.get("modelAccounting", {"spentMicros": 0, "reservedMicros": 0, "calls": []}),
+            "buildId": row["seq"],
+            "report": report,
+        }
+        match = record, payload, spec
+    require(match is not None, "ARTIFACT_NOT_FOUND")
+    return match
+
+
+def artifact_record(store: TaskStore, package_sha256: str, *, task_id: str | None = None) -> dict[str, Any]:
     with store._transaction() as db:
-        rows = db.execute(
-            "SELECT b.seq, b.report_json, b.package, t.id, t.project_id, t.spec_version, t.spec_sha256, t.spec_json "
-            "FROM builds b JOIN tasks t ON t.id = b.task_id WHERE b.package IS NOT NULL ORDER BY b.seq"
-        ).fetchall()
-        for row in rows:
-            payload = bytes(row["package"])
-            if digest(payload) != package_sha256:
-                continue
-            report = json.loads(row["report_json"])
-            spec = json.loads(row["spec_json"])
-            require(report.get("ok") is True and report.get("status") == "built"
-                    and report.get("deliverable") is False
-                    and report.get("artifact", {}).get("sha256") == package_sha256
-                    and report.get("specSha256") == row["spec_sha256"] == digest(encoded(spec))
-                    and report.get("specVersion") == row["spec_version"] == spec.get("version")
-                    and report.get("taskId") == row["id"]
-                    and spec.get("projectId") == row["project_id"], "BUILD_BINDING_MISMATCH")
-            matches.append({
-                "packageSha256": package_sha256,
-                "sizeBytes": len(payload),
-                "status": "built",
-                "deliverable": False,
-                "taskId": row["id"],
-                "projectId": row["project_id"],
-                "confirmationEventId": report.get("confirmationEventId"),
-                "specVersion": row["spec_version"],
-                "specSha256": row["spec_sha256"],
-                "templateVersion": report.get("templateVersion"),
-                "model": report.get("model"),
-                "sourceSha256": report.get("sourceSha256"),
-                "sourceRevision": report.get("sourceRevision", []),
-                "checks": report.get("checks", []),
-                "isolatedChecks": report.get("isolatedChecks", {}),
-                "modelAccounting": report.get("modelAccounting", {"spentMicros": 0, "reservedMicros": 0, "calls": []}),
-                "buildId": row["seq"],
-                "report": report,
-            })
-    require(bool(matches), "ARTIFACT_NOT_FOUND")
-    require(len(matches) == 1, "ARTIFACT_HASH_AMBIGUOUS")
-    return matches[0]
+        record, _, _ = _artifact_snapshot(db, package_sha256, task_id=task_id)
+        return record
 
 
-def export_artifact(store: TaskStore, package_sha256: str, output: Path) -> dict[str, Any]:
-    record = artifact_record(store, package_sha256)
+def _write_artifact(output: Path, payload: bytes) -> Path:
     output = Path(os.path.abspath(output))
     no_links(output.parent)
     require(output.parent.is_dir(), "DELIVERY_NOT_FOUND")
     require(not output.exists(), "DELIVERY_DESTINATION_EXISTS")
-    with store._transaction() as db:
-        row = db.execute("SELECT package FROM builds WHERE seq = ?", (record["buildId"],)).fetchone()
-        require(row is not None, "ARTIFACT_NOT_FOUND")
-        payload = bytes(row["package"])
-    require(digest(payload) == package_sha256, "PACKAGE_HASH_MISMATCH")
     temporary = output.with_name("." + output.name + "." + uuid.uuid4().hex + ".tmp")
     try:
         with temporary.open("xb") as stream:
             stream.write(payload)
-        temporary.rename(output)
+        try:
+            if os.name == "nt":
+                temporary.rename(output)
+            else:
+                os.link(temporary, output)
+        except FileExistsError:
+            raise DeliveryError("DELIVERY_DESTINATION_EXISTS") from None
     finally:
         temporary.unlink(missing_ok=True)
-    return {"path": str(output), "packageSha256": package_sha256, "sizeBytes": len(payload),
+    return output
+
+
+def export_artifact(store: TaskStore, package_sha256: str, output: Path) -> dict[str, Any]:
+    with store._transaction() as db:
+        record, payload, _ = _artifact_snapshot(db, package_sha256)
+    path = _write_artifact(output, payload)
+    return {"path": str(path), "packageSha256": package_sha256, "sizeBytes": len(payload),
             "status": "built", "deliverable": False, "taskId": record["taskId"]}
+
+
+def _publication_fields(db: sqlite3.Connection, request: dict) -> dict:
+    try:
+        record, payload, spec = _artifact_snapshot(db, request["packageSha256"], build_id=request["buildId"])
+        require(all(request[key] == record[key] for key in delivery_protocol.BUILD | {"projectId"}),
+                "DELIVERY_BINDING_MISMATCH")
+        report = record["report"]
+        binding = db.execute(
+            "SELECT confirmation_event_id, project_id, spec_version, spec_sha256 FROM confirmation_tasks"
+            " WHERE task_id = ?", (record["taskId"],)
+        ).fetchone()
+        require(spec["status"] == "confirmed" and report.get("projectId") == record["projectId"] and (
+            tuple(binding) == (record["confirmationEventId"], record["projectId"],
+                               record["specVersion"], record["specSha256"])
+            if binding else record["confirmationEventId"] is None
+        ), "DELIVERY_BINDING_MISMATCH")
+        manifest, manifest_hash = _checked_package(payload, report, spec)
+        require(report.get("stage") == "complete" and report.get("staticChecks") == record["checks"]
+                and report["artifact"].get("sizeBytes") == len(payload), "BUILD_NOT_AVAILABLE")
+        packaging = report["packaging"]
+        require(packaging.get("ok") is True and packaging.get("deterministic") is True
+                and packaging.get("roundTrip") == "passed" and packaging.get("sizeBytes") == len(payload)
+                and packaging.get("packageSha256") == request["packageSha256"]
+                and packaging.get("sourceSha256") == record["sourceSha256"], "BUILD_NOT_AVAILABLE")
+        isolated = record["isolatedChecks"]
+        require(set(isolated) == {"build", "test", "preview"}
+                and all(result["code"] == "OK" and type(result["exitCode"]) is int and result["exitCode"] == 0
+                        for result in isolated.values())
+                and report.get("executedGeneratedCode") is True
+                and INTERACTION_PASS in isolated["preview"]["output"], "BUILD_NOT_AVAILABLE")
+    except DeliveryError as error:
+        if error.code in {"BUILD_BINDING_MISMATCH", "PACKAGE_HASH_MISMATCH", "DELIVERY_BINDING_MISMATCH"}:
+            raise DeliveryError("DELIVERY_BINDING_MISMATCH") from None
+        raise DeliveryError("BUILD_NOT_AVAILABLE") from None
+    except (ValueError, AttributeError, KeyError, TypeError, zipfile.BadZipFile):
+        raise DeliveryError("BUILD_NOT_AVAILABLE") from None
+    return {
+        "specVersion": record["specVersion"], "specSha256": record["specSha256"],
+        "pluginId": manifest["id"], "pluginName": manifest["name"], "pluginVersion": manifest["version"],
+        "hostApi": manifest["hostApi"], "manifestSha256": manifest_hash, "sizeBytes": len(payload),
+        "packageFile": f"{manifest['id']}-{manifest['version']}.zip",
+        "checks": dict.fromkeys(delivery_protocol.CHECKS, True),
+    }
+
+
+def _utc(value: datetime) -> str:
+    return value.isoformat().replace("+00:00", "Z")
+
+
+def publish_candidate(
+    store: TaskStore, request: dict, pairing_expiry: Callable[[dict, datetime], datetime],
+    *, clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+) -> dict:
+    """Persist the request and receipt with the snapshot reference in one transaction."""
+    request_json = encoded(request).decode("utf-8")
+    request = delivery_protocol.parse(request_json)
+    require(request["type"] == "delivery.publish", "INVALID_REQUEST")
+    request_id = request["requestId"]
+    with store._transaction() as db:
+        prior = db.execute("SELECT request_json, receipt_json FROM candidate_deliveries WHERE request_id = ?",
+                           (request_id,)).fetchone()
+        if prior is not None:
+            require(prior["request_json"] == request_json, "REQUEST_ID_CONFLICT")
+            receipt = delivery_protocol.parse(prior["receipt_json"])
+        else:
+            fields = _publication_fields(db, request)
+            offered_at = clock()
+            expires_at = min(pairing_expiry(request, offered_at), offered_at + delivery_protocol.MAX_OFFER_AGE)
+            require(expires_at > offered_at, "AUTH_REQUIRED")
+            receipt = {
+                "deliveryVersion": 1, "type": "delivery.receipt", "deliveryId": str(uuid.uuid4()),
+                **{key: request[key] for key in delivery_protocol.TARGET | delivery_protocol.BUILD},
+                **fields, "offeredAt": _utc(offered_at), "expiresAt": _utc(expires_at),
+            }
+            receipt_json = encoded(receipt).decode("utf-8")
+            try:
+                delivery_protocol.parse(receipt_json)
+            except ProtocolError:
+                raise DeliveryError("BUILD_NOT_AVAILABLE") from None
+            db.execute(
+                "INSERT INTO candidate_deliveries(id, request_id, request_json, build_id, receipt_json, status, state_at)"
+                " VALUES (?, ?, ?, ?, ?, 'offered', ?)",
+                (receipt["deliveryId"], request_id, request_json, request["buildId"], receipt_json, receipt["offeredAt"]),
+            )
+    return {"deliveryVersion": 1, "type": "delivery.published", "requestId": request_id, "receipt": receipt}
+
+
+def _offer_row(db: sqlite3.Connection, delivery_id: str) -> sqlite3.Row:
+    require(UUID.fullmatch(delivery_id), "INVALID_REQUEST")
+    row = db.execute("SELECT * FROM candidate_deliveries WHERE id = ?", (delivery_id,)).fetchone()
+    require(row is not None, "DELIVERY_NOT_FOUND")
+    return row
+
+
+def inspect_candidate(store: TaskStore, delivery_id: str, *, now: datetime) -> dict:
+    """Read local publication history, including expired offers."""
+    with store._transaction() as db:
+        row = _offer_row(db, delivery_id)
+        receipt = delivery_protocol.parse(row["receipt_json"])
+        state, state_at = row["status"], row["state_at"]
+        if state == "offered" and now >= datetime.fromisoformat(receipt["expiresAt"]):
+            state, state_at = "expired", receipt["expiresAt"]
+            db.execute("UPDATE candidate_deliveries SET status = ?, state_at = ? WHERE id = ?",
+                       (state, state_at, delivery_id))
+        return {"status": state, "stateAt": state_at, "receipt": receipt}
+
+
+def export_candidate(store: TaskStore, delivery_id: str, output: Path) -> dict:
+    """Export the exact original ZIP referenced by a local publication record."""
+    with store._transaction() as db:
+        row = _offer_row(db, delivery_id)
+        receipt = delivery_protocol.parse(row["receipt_json"])
+        record, payload, _ = _artifact_snapshot(db, receipt["packageSha256"], build_id=row["build_id"])
+        require(receipt["deliveryId"] == delivery_id and all(
+            receipt[key] == record[key] for key in
+            delivery_protocol.BUILD | {"projectId", "specVersion", "specSha256", "sizeBytes"}
+        ), "DELIVERY_BINDING_MISMATCH")
+    path = _write_artifact(output, payload)
+    return {"path": str(path), "deliveryId": delivery_id, "packageSha256": receipt["packageSha256"],
+            "sizeBytes": len(payload), "status": "built", "deliverable": False}
 
 
 class AdbTransport:
@@ -239,9 +392,13 @@ def main() -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     lookup = commands.add_parser("lookup", help="Resolve a successful immutable build by package SHA-256")
     lookup.add_argument("package_sha256")
+    lookup.add_argument("--task-id", help="Select a known task when multiple builds share the same ZIP digest")
     export_hash = commands.add_parser("export-sha", help="Export exact bytes from a retained build hash")
     export_hash.add_argument("package_sha256")
     export_hash.add_argument("--output", type=Path, required=True)
+    export_offer = commands.add_parser("export-candidate", help="Export exact bytes referenced by a local delivery ID")
+    export_offer.add_argument("delivery_id")
+    export_offer.add_argument("--output", type=Path, required=True)
     for name in ("export", "verify", "push"):
         sub = commands.add_parser(name)
         sub.add_argument("task_id")
@@ -254,9 +411,11 @@ def main() -> int:
     try:
         store = TaskStore(args.store)
         if args.command == "lookup":
-            result = {"ok": True, **artifact_record(store, args.package_sha256)}
+            result = {"ok": True, **artifact_record(store, args.package_sha256, task_id=args.task_id)}
         elif args.command == "export-sha":
             result = {"ok": True, **export_artifact(store, args.package_sha256, args.output)}
+        elif args.command == "export-candidate":
+            result = {"ok": True, **export_candidate(store, args.delivery_id, args.output)}
         elif args.command == "export":
             result = {"ok": True, "status": "exported", **export_delivery(store, args.task_id, args.directory)}
         elif args.command == "verify":
@@ -265,7 +424,7 @@ def main() -> int:
             verify_delivery(store, args.task_id, args.directory)
             transport = AdbTransport(args.adb, args.serial, allow_physical=args.allow_physical)
             result = push_delivery(store, args.task_id, args.directory, transport)
-    except (DeliveryError, TaskError, PackageError, GenerationError) as error:
+    except (DeliveryError, TaskError, PackageError, GenerationError, ProtocolError) as error:
         result = {"ok": False, "code": error.code, "deliverable": False}
     except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile):
         result = {"ok": False, "code": "DELIVERY_INVALID_OR_UNAVAILABLE", "deliverable": False}

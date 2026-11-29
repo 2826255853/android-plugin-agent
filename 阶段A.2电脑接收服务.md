@@ -17,9 +17,11 @@ python scripts/desktop_receiver.py start --bind 192.168.1.23 --port 8443
 | `pair` | 显示一个有效期最多 10 分钟的六位配对码。下一次执行会替换未使用的码。 |
 | `pending` | 查看待确认的申请 ID、设备名称、设备 ID、客户端提供的密钥指纹和过期时间。 |
 | `approve REQUEST_ID` / `reject REQUEST_ID` | 核对设备信息后，明确批准或拒绝对应申请。 |
-| `devices` | 查看各设备的最近配对状态和有效期。 |
+| `devices` | 查看各设备最近一次配对的设备 ID、凭据 ID、状态和有效期。 |
 | `revoke DEVICE_ID [REASON]` | 撤销指定设备。原因可选 `user_requested`（默认）、`credential_compromised` 或 `device_removed`。 |
 | `inbox` | 查看消息 ID、项目 ID、电脑接收时间、状态和正文。A.3 的存储与清理说明见 [持久收件箱](阶段A.3持久收件箱.md)。 |
+| `delivery publish REQUEST_ID PROJECT_ID DEVICE_ID CREDENTIAL_ID TASK_ID BUILD_ID PACKAGE_SHA256` | 向指定配对设备发布成功构建快照。 [阶段 D.2](阶段D.2定向发布候选包.md) |
+| `delivery show DELIVERY_ID` | 查询电脑本地的发布状态及原回执。 |
 | `stop` | 关闭监听和当前连接。Ctrl+C 或关闭标准输入也可结束服务。 |
 
 `pair` 和 `inbox` 的输出是供操作者查看的控制台内容，分别包含临时配对码和用户正文。应在本机交互式控制台中查看。普通错误日志只输出固定错误分类。

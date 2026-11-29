@@ -44,6 +44,7 @@ STATIC_CHECKS = (
     "confirmed_spec_binding", "manifest_contract", "resource_integrity", "local_resource_references",
     "page_structure", "field_limits", "package_roundtrip",
 )
+INTERACTION_PASS = '<output id="c5-result">PASS</output>'
 
 
 class GenerationError(ValueError):
@@ -373,7 +374,7 @@ document.addEventListener("DOMContentLoaded", () => setTimeout(() => {{
                 failed_check = next((name for name, result in report["isolatedChecks"].items()
                                      if result.get("code") == "NOT_RUN"
                                      or result.get("code") != "OK"
-                                     or (name == "preview" and '<output id="c5-result">PASS</output>'
+                                     or (name == "preview" and INTERACTION_PASS
                                          not in result.get("output", ""))), None)
                 if failed_check:
                     result = report["isolatedChecks"][failed_check]

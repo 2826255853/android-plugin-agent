@@ -138,7 +138,7 @@ sys.exit(desktop_receiver.main())
 class Console:
     def __init__(self, home: Path, address: str, port: int = 0, *,
                  interrupt: str | None = None, reply_fault: Path | None = None, spec_store: Path | None = None,
-                 model_budget: int | None = None, relay_usage: Path | None = None):
+                 model_budget: int | None = None, relay_usage: Path | None = None, task_store: Path | None = None):
         command = [sys.executable, SCRIPT]
         if interrupt:
             command = [sys.executable, "-c", INTERRUPT, SCRIPT.parent, interrupt]
@@ -148,6 +148,8 @@ class Console:
             command = [sys.executable, "-c", ISOLATED_SPEC_STORE, SCRIPT.parent, spec_store,
                        str(relay_usage) if relay_usage is not None else ""]
         command += ["start", "--bind", address, "--port", str(port)]
+        if task_store is not None:
+            command += ["--generation-task-store", str(task_store)]
         if relay_usage is not None:
             command += ["--model-provider", "kakou"]
         if model_budget is not None:
