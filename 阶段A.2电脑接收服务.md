@@ -22,6 +22,7 @@ python scripts/desktop_receiver.py start --bind 192.168.1.23 --port 8443
 | `inbox` | 查看消息 ID、项目 ID、电脑接收时间、状态和正文。A.3 的存储与清理说明见 [持久收件箱](阶段A.3持久收件箱.md)。 |
 | `delivery publish REQUEST_ID PROJECT_ID DEVICE_ID CREDENTIAL_ID TASK_ID BUILD_ID PACKAGE_SHA256` | 向指定配对设备发布成功构建快照。 [阶段 D.2](阶段D.2定向发布候选包.md) |
 | `delivery show DELIVERY_ID` | 查询电脑本地的发布状态及原回执。 |
+| `delivery revoke REQUEST_ID DELIVERY_ID` | 撤销候选并持久保存结果。重试使用原请求 ID。 |
 | `stop` | 关闭监听和当前连接。Ctrl+C 或关闭标准输入也可结束服务。 |
 
 `pair` 和 `inbox` 的输出是供操作者查看的控制台内容，分别包含临时配对码和用户正文。应在本机交互式控制台中查看。普通错误日志只输出固定错误分类。
@@ -36,7 +37,9 @@ python scripts/desktop_receiver.py start --bind 192.168.1.23 --port 8443
 | `/v1/messages` | `message.send` | A.3 在验证凭据并提交消息后返回 HTTP 200 和 `message.receipt` 的 `received` 状态。 |
 | `/v1/status` | `status.query` | 验证凭据后返回本设备指定消息的状态。找不到消息时返回 HTTP 404 和 `MESSAGE_NOT_FOUND`。 |
 
-消息和查询请求通过 `Authorization: Bearer <credential>` 提交令牌，在 JSON 中携带 `deviceId` 和 `credentialId`。缺少或不匹配的凭据返回 `AUTH_REQUIRED`。已撤销设备使用原凭据发起请求时收到 HTTP 403 和 `pair.revoked`。撤销即时生效，重新配对签发新凭据。所有 HTTP 响应关闭连接，并使用 `Cache-Control: no-store`。
+消息和状态查询请求通过 `Authorization: Bearer <credential>` 提交令牌，在 JSON 中携带 `deviceId` 和 `credentialId`。缺少或不匹配的凭据返回 `AUTH_REQUIRED`。已撤销设备使用原凭据发起请求时收到 HTTP 403 和 `pair.revoked`。撤销即时生效，重新配对签发新凭据。所有 HTTP 响应关闭连接，并使用 `Cache-Control: no-store`。
+
+候选包通过 `/v1/delivery/query`、`/v1/delivery/lookup` 和 `/v1/delivery/download` 查询和分段读取。候选端点通过 `X-Credential-Id` 请求头绑定既有配对凭据，并返回候选交付契约定义的响应。[阶段 D.3 候选包查询与下载](阶段D.3候选包查询与下载.md)
 
 服务最多处理 16 条活动连接，TLS 握手和单次 I/O 各限 5 秒，请求头和请求体的读取合计最多 10 秒。配对端点全局限每 60 秒 10 次尝试，等待确认的申请最多 8 条。请求体上限 128 KiB，正文上限 12,000 个 Unicode 字符。
 

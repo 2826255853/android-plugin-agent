@@ -14,6 +14,7 @@ import tempfile
 import uuid
 import zipfile
 from datetime import datetime, timezone
+from itertools import islice
 from pathlib import Path
 from typing import Any, Callable
 
@@ -312,17 +313,102 @@ def _offer_row(db: sqlite3.Connection, delivery_id: str) -> sqlite3.Row:
     return row
 
 
+def _offer_state(db: sqlite3.Connection, row: sqlite3.Row, receipt: dict, now: datetime) -> tuple[str, str]:
+    status, state_at = row["status"], row["state_at"]
+    if status == "offered" and now >= datetime.fromisoformat(receipt["expiresAt"]):
+        status, state_at = "expired", receipt["expiresAt"]
+        db.execute("UPDATE candidate_deliveries SET status = ?, state_at = ? WHERE id = ?",
+                   (status, state_at, row["id"]))
+    return status, state_at
+
+
 def inspect_candidate(store: TaskStore, delivery_id: str, *, now: datetime) -> dict:
     """Read local publication history, including expired offers."""
     with store._transaction() as db:
         row = _offer_row(db, delivery_id)
         receipt = delivery_protocol.parse(row["receipt_json"])
-        state, state_at = row["status"], row["state_at"]
-        if state == "offered" and now >= datetime.fromisoformat(receipt["expiresAt"]):
-            state, state_at = "expired", receipt["expiresAt"]
-            db.execute("UPDATE candidate_deliveries SET status = ?, state_at = ? WHERE id = ?",
-                       (state, state_at, delivery_id))
+        state, state_at = _offer_state(db, row, receipt, now)
         return {"status": state, "stateAt": state_at, "receipt": receipt}
+
+
+def list_candidates(store: TaskStore, request: dict, scope: delivery_protocol.Scope,
+                    *, clock: Callable[[], datetime]) -> dict:
+    with store._transaction() as db:
+        now = clock()
+        rows = db.execute("""SELECT receipt_json FROM candidate_deliveries
+            WHERE status = 'offered' AND id > ?
+              AND json_extract(receipt_json, '$.sourceFingerprint') = ?
+              AND json_extract(receipt_json, '$.deviceId') = ?
+              AND json_extract(receipt_json, '$.credentialId') = ?
+              AND json_extract(receipt_json, '$.projectId') = ?
+              AND json_extract(receipt_json, '$.expiresAt') >= ?
+            ORDER BY id""", (request["after"], scope.source_fingerprint, scope.device_id, scope.credential_id,
+                             scope.project_id, now.strftime("%Y-%m-%dT%H:%M:%S")))
+        # The SQL cutoff includes the entire current UTC second. Compare the exact instant below.
+        receipts = (delivery_protocol.parse(row["receipt_json"]) for row in rows)
+        active = (receipt for receipt in receipts if now < datetime.fromisoformat(receipt["expiresAt"]))
+        limit = request["limit"]
+        page = list(islice(active, limit + 1))
+    return {"deliveryVersion": 1, "type": "delivery.page", "requestId": request["requestId"],
+            "projectId": scope.project_id, "after": request["after"], "receipts": page[:limit],
+            "hasMore": len(page) > limit}
+
+
+def _bound_payload(db: sqlite3.Connection, row: sqlite3.Row, receipt: dict) -> bytes:
+    record, payload, _ = _artifact_snapshot(db, receipt["packageSha256"], build_id=row["build_id"])
+    require(receipt["deliveryId"] == row["id"] and all(
+        receipt[key] == record[key] for key in
+        delivery_protocol.BUILD | {"projectId", "specVersion", "specSha256", "sizeBytes"}
+    ), "DELIVERY_BINDING_MISMATCH")
+    return payload
+
+
+def read_candidate(store: TaskStore, request: dict, scope: delivery_protocol.Scope,
+                   *, clock: Callable[[], datetime]) -> tuple[dict, bytes | None]:
+    with store._transaction() as db:
+        now = clock()
+        row = _offer_row(db, request["deliveryId"])
+        receipt = delivery_protocol.parse(row["receipt_json"])
+        receipt_scope = delivery_protocol.Scope(receipt["sourceFingerprint"], receipt["deviceId"],
+                                                receipt["credentialId"], receipt["projectId"])
+        require(receipt["deliveryId"] == row["id"] and receipt_scope == scope, "DELIVERY_NOT_FOUND")
+        status, _ = _offer_state(db, row, receipt, now)
+        if status == "offered":
+            if request["type"] == "delivery.lookup":
+                return receipt, None
+            delivery_protocol.check_segment(request, receipt)
+            try:
+                payload = _bound_payload(db, row, receipt)
+            except DeliveryError:
+                raise DeliveryError("DELIVERY_BINDING_MISMATCH") from None
+            offset = request["offset"]
+            return receipt, payload[offset:offset + request["length"]]
+    raise DeliveryError("DELIVERY_EXPIRED" if status == "expired" else "DELIVERY_REVOKED")
+
+
+def revoke_candidate(store: TaskStore, request: dict, *, clock: Callable[[], datetime]) -> dict:
+    delivery_protocol.validate(request)
+    require(request["type"] == "delivery.revoke", "INVALID_REQUEST")
+    delivery_id, request_id = request["deliveryId"], request["requestId"]
+    with store._transaction() as db:
+        prior = db.execute("SELECT delivery_id FROM candidate_revocations WHERE request_id = ?",
+                           (request_id,)).fetchone()
+        if prior is not None:
+            require(prior["delivery_id"] == delivery_id, "REQUEST_ID_CONFLICT")
+            status = "revoked"
+        else:
+            row = _offer_row(db, delivery_id)
+            receipt = delivery_protocol.parse(row["receipt_json"])
+            now = clock()
+            status, _ = _offer_state(db, row, receipt, now)
+            if status == "offered":
+                db.execute("UPDATE candidate_deliveries SET status = 'revoked', state_at = ? WHERE id = ?",
+                           (_utc(now), delivery_id))
+            if status != "expired":
+                db.execute("INSERT INTO candidate_revocations(request_id, delivery_id) VALUES (?, ?)",
+                           (request_id, delivery_id))
+    require(status != "expired", "DELIVERY_EXPIRED")
+    return {"deliveryVersion": 1, "type": "delivery.revoked", "requestId": request_id, "deliveryId": delivery_id}
 
 
 def export_candidate(store: TaskStore, delivery_id: str, output: Path) -> dict:
@@ -330,11 +416,7 @@ def export_candidate(store: TaskStore, delivery_id: str, output: Path) -> dict:
     with store._transaction() as db:
         row = _offer_row(db, delivery_id)
         receipt = delivery_protocol.parse(row["receipt_json"])
-        record, payload, _ = _artifact_snapshot(db, receipt["packageSha256"], build_id=row["build_id"])
-        require(receipt["deliveryId"] == delivery_id and all(
-            receipt[key] == record[key] for key in
-            delivery_protocol.BUILD | {"projectId", "specVersion", "specSha256", "sizeBytes"}
-        ), "DELIVERY_BINDING_MISMATCH")
+        payload = _bound_payload(db, row, receipt)
     path = _write_artifact(output, payload)
     return {"path": str(path), "deliveryId": delivery_id, "packageSha256": receipt["packageSha256"],
             "sizeBytes": len(payload), "status": "built", "deliverable": False}

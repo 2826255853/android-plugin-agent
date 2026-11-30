@@ -141,6 +141,13 @@ class TaskStore:
                     status TEXT NOT NULL CHECK(status IN ('offered', 'expired', 'revoked')),
                     state_at TEXT NOT NULL
                 );
+                CREATE INDEX IF NOT EXISTS candidate_delivery_scope ON candidate_deliveries (
+                    json_extract(receipt_json, '$.sourceFingerprint'), json_extract(receipt_json, '$.deviceId'),
+                    json_extract(receipt_json, '$.credentialId'), json_extract(receipt_json, '$.projectId'), id
+                ) WHERE status = 'offered';
+                CREATE TABLE IF NOT EXISTS candidate_revocations (
+                    request_id TEXT PRIMARY KEY, delivery_id TEXT NOT NULL REFERENCES candidate_deliveries(id)
+                );
                 CREATE TABLE IF NOT EXISTS project_model_budgets (
                     project_id TEXT PRIMARY KEY, max_cost_micros INTEGER NOT NULL
                 );

@@ -24,6 +24,7 @@ from pathlib import Path
 from time import monotonic
 from uuid import uuid4
 
+import delivery_protocol
 from message_protocol import (
     CREDENTIAL, DEVICE_ID, MAX_REQUEST_BYTES, RETRY_WINDOW_SECONDS, SCHEMA_VERSION,
     UUID, ProtocolError, parse_json, validate_envelope,
@@ -32,7 +33,8 @@ from dialogue_coordinator import DEFAULT_MODEL_CONFIG, DialogueCoordinator
 from dialogue_protocol import strict_object, validate as validate_dialogue
 from model_boundary import MODELS, Config, ModelError, MockProvider
 from openai_model import OpenAIProvider
-from plugin_delivery import DeliveryError, inspect_candidate, publish_candidate
+from plugin_delivery import (DeliveryError, inspect_candidate, list_candidates, publish_candidate,
+                             read_candidate, revoke_candidate)
 from receiver_inbox import Inbox
 from task_runtime import DEFAULT_STORE as DEFAULT_TASK_STORE, TaskStore
 from receiver_storage import ReceiverStorage, StorageError
@@ -53,6 +55,11 @@ DIALOGUE_ROUTES = {
     "/v1/dialogue/pull": "dialogue.pull",
     "/v1/dialogue/ack": "dialogue.ack",
     "/v1/dialogue/submit": "phone.",
+}
+DELIVERY_ROUTES = {f"/v1/delivery/{action}": f"delivery.{action}" for action in ("query", "lookup", "download")}
+DELIVERY_HTTP_ERRORS = {
+    "DELIVERY_NOT_FOUND": 404, "REQUEST_ID_CONFLICT": 409, "DELIVERY_BINDING_MISMATCH": 409,
+    "DELIVERY_EXPIRED": 410, "DELIVERY_REVOKED": 410, "DELIVERY_RANGE_INVALID": 416, "INTERNAL_ERROR": 500,
 }
 HTTP_ERRORS = {
     "AUTH_REQUIRED": 401, "DEVICE_REVOKED": 403, "PAIRING_REQUIRED": 403,
@@ -364,6 +371,38 @@ class Receiver:
             raise DeliveryError("DELIVERY_NOT_FOUND")
         return inspect_candidate(self.task_store, delivery_id, now=now())
 
+    def revoke_delivery(self, request: dict) -> dict:
+        if self.task_store is None:
+            raise DeliveryError("DELIVERY_NOT_FOUND")
+        return revoke_candidate(self.task_store, request, clock=now)
+
+    def delivery_request(self, request: dict, token: str, credential_id: str) -> tuple[dict, bytes | None]:
+        with self.lock:
+            record = self.devices.get(credential_id)
+            if record is None or not secrets.compare_digest(record["credentialDigest"], token_digest(token)):
+                raise ProtocolError("AUTH_REQUIRED")
+            if "revokedAt" in record:
+                raise ProtocolError("DEVICE_REVOKED")
+            if self.stopped or self.task_store is None:
+                raise ProtocolError("INTERNAL_ERROR")
+
+            expiry = date(record["credentialExpiresAt"])
+
+            def active_at() -> datetime:
+                checked_at = now()
+                if expiry <= checked_at:
+                    raise ProtocolError("AUTH_REQUIRED")
+                return checked_at
+
+            scope = delivery_protocol.Scope(self.fingerprint, record["deviceId"], credential_id, request["projectId"])
+            if request["type"] == "delivery.query":
+                return list_candidates(self.task_store, request, scope, clock=active_at), None
+            receipt, segment = read_candidate(self.task_store, request, scope, clock=active_at)
+            if segment is not None:
+                return receipt, segment
+            return {"deliveryVersion": 1, "type": "delivery.found", "requestId": request["requestId"],
+                    "receipt": receipt}, None
+
     def inbox(self) -> list[dict]:
         with self.lock:
             return self.message_store.list()
@@ -492,6 +531,10 @@ class ReceiverHandler(BaseHTTPRequestHandler):
         return body
 
     def do_POST(self) -> None:
+        delivery_operation = DELIVERY_ROUTES.get(self.path)
+        if delivery_operation is not None:
+            self.handle_delivery(delivery_operation)
+            return
         request_id = None
         message_id = None
         operation = ROUTES.get(self.path)
@@ -508,15 +551,7 @@ class ReceiverHandler(BaseHTTPRequestHandler):
                 kind = request["type"]
                 if kind != dialogue_operation and not (dialogue_operation == "phone." and kind.startswith("phone.")):
                     raise ProtocolError("INVALID_REQUEST")
-                authorization = self.headers.get_all("Authorization", [])
-                credential_ids = self.headers.get_all("X-Credential-Id", [])
-                if (len(authorization) != 1 or not authorization[0].lower().startswith("bearer ")
-                        or len(credential_ids) != 1 or not UUID.fullmatch(credential_ids[0])):
-                    raise ProtocolError("AUTH_REQUIRED")
-                token = authorization[0][7:]
-                if not CREDENTIAL.fullmatch(token):
-                    raise ProtocolError("AUTH_REQUIRED")
-                status, payload = receiver.dialogue_request(request, token, credential_ids[0])
+                status, payload = receiver.dialogue_request(request, self.bearer_token(), self.credential_id())
             except ProtocolError as error:
                 self.dialogue_failure(request, error.code)
                 return
@@ -547,12 +582,7 @@ class ReceiverHandler(BaseHTTPRequestHandler):
                 payload = receiver.wait_for_pairing(request, self.request)
                 status = 200
             else:
-                if len(authorization) != 1 or not authorization[0].lower().startswith("bearer "):
-                    raise ProtocolError("AUTH_REQUIRED")
-                token = authorization[0][7:]
-                if not CREDENTIAL.fullmatch(token):
-                    raise ProtocolError("AUTH_REQUIRED")
-                status, payload = receiver.message(request, token)
+                status, payload = receiver.message(request, self.bearer_token())
         except ProtocolError as error:
             self.failure(request_id, error.code, message_id)
             return
@@ -562,6 +592,58 @@ class ReceiverHandler(BaseHTTPRequestHandler):
             self.failure(request_id, "INTERNAL_ERROR", message_id)
             return
         self.respond(status, payload)
+
+    def bearer_token(self) -> str:
+        authorization = self.headers.get_all("Authorization", [])
+        if len(authorization) != 1 or not authorization[0].lower().startswith("bearer "):
+            raise ProtocolError("AUTH_REQUIRED")
+        token = authorization[0][7:]
+        if not CREDENTIAL.fullmatch(token):
+            raise ProtocolError("AUTH_REQUIRED")
+        return token
+
+    def credential_id(self) -> str:
+        values = self.headers.get_all("X-Credential-Id", [])
+        if len(values) != 1 or not UUID.fullmatch(values[0]):
+            raise ProtocolError("AUTH_REQUIRED")
+        return values[0]
+
+    def handle_delivery(self, operation: str) -> None:
+        request_id = None
+        try:
+            request = parse_json(self.read_request_body())
+            candidate_id = request.get("requestId")
+            if isinstance(candidate_id, str) and UUID.fullmatch(candidate_id):
+                request_id = candidate_id
+            delivery_protocol.validate(request)
+            if request["type"] != operation:
+                raise ProtocolError("INVALID_REQUEST")
+            payload, segment = self.server.receiver.delivery_request(request, self.bearer_token(), self.credential_id())
+        except (ProtocolError, DeliveryError) as error:
+            self.delivery_failure(request_id, error.code)
+            return
+        except (TimeoutError, ConnectionError, ssl.SSLError):
+            return
+        except (OSError, sqlite3.Error, ValueError):
+            self.delivery_failure(request_id, "INTERNAL_ERROR")
+            return
+        if segment is None:
+            self.respond(200, payload)
+        else:
+            start = request["offset"]
+            self.respond_body(206, segment, "application/octet-stream", {
+                "Content-Range": f"bytes {start}-{start + len(segment) - 1}/{payload['sizeBytes']}",
+                "ETag": f'"{payload["packageSha256"]}"',
+                "X-Delivery-Id": payload["deliveryId"],
+                "X-Delivery-Request-Id": request["requestId"],
+            })
+
+    def delivery_failure(self, request_id: str | None, code: str) -> None:
+        if request_id is None:
+            self.failure(None, code, None)
+            return
+        status = DELIVERY_HTTP_ERRORS.get(code, HTTP_ERRORS.get(code, 400))
+        self.respond(status, delivery_error(request_id, code))
 
     def failure(self, request_id: str | None, code: str, message_id: str | None) -> None:
         audit(message_id, error=code)
@@ -577,12 +659,18 @@ class ReceiverHandler(BaseHTTPRequestHandler):
 
     def respond(self, status: int, payload: dict) -> None:
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        self.respond_body(status, body, "application/json; charset=utf-8")
+
+    def respond_body(self, status: int, body: bytes, content_type: str, headers: dict[str, str] | None = None) -> None:
         self.close_connection = True
         self.send_response_only(status)
         self.send_header("Connection", "close")
-        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Type", content_type)
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
+        if headers is not None:
+            for name, value in headers.items():
+                self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
 
@@ -591,6 +679,10 @@ def display(value: dict | list) -> None:
     line = json.dumps(value, ensure_ascii=False)
     # Preserve readable Unicode while escaping terminal controls and invisible formatting characters.
     print("".join(char if char.isprintable() else json.dumps(char)[1:-1] for char in line), flush=True)
+
+
+def delivery_error(request_id: str, code: str) -> dict:
+    return {"deliveryVersion": 1, "type": "delivery.error", "requestId": request_id, "code": code}
 
 
 def publish_from_console(receiver: Receiver, request_id: str, project_id: str, device_id: str,
@@ -610,7 +702,19 @@ def publish_from_console(receiver: Receiver, request_id: str, project_id: str, d
         code = error.code
     except (OSError, sqlite3.Error):
         code = "INTERNAL_ERROR"
-    return {"deliveryVersion": 1, "type": "delivery.error", "requestId": request_id, "code": code}
+    return delivery_error(request_id, code)
+
+
+def revoke_from_console(receiver: Receiver, request_id: str, delivery_id: str) -> dict:
+    if not UUID.fullmatch(request_id):
+        raise ProtocolError("INVALID_REQUEST")
+    try:
+        return receiver.revoke_delivery({"deliveryVersion": 1, "type": "delivery.revoke",
+                                         "requestId": request_id, "deliveryId": delivery_id})
+    except (DeliveryError, ProtocolError) as error:
+        return delivery_error(request_id, error.code)
+    except (OSError, sqlite3.Error):
+        return delivery_error(request_id, "INTERNAL_ERROR")
 
 
 def console(server: ReceiverServer) -> None:
@@ -642,6 +746,8 @@ def console(server: ReceiverServer) -> None:
                                                  credential_id, task_id, build_id, sha256))
                 case ["delivery", "show", delivery_id]:
                     display(receiver.show_delivery(delivery_id))
+                case ["delivery", "revoke", request_id, delivery_id]:
+                    display(revoke_from_console(receiver, request_id, delivery_id))
                 case ["inbox"]:
                     display(receiver.inbox())
                 case ["inbox", "clear", "CONFIRM"]:
@@ -661,7 +767,7 @@ def console(server: ReceiverServer) -> None:
                     display({"commands": ["status", "pair", "pending", "approve REQUEST_ID",
                                           "reject REQUEST_ID", "devices", "revoke DEVICE_ID [REASON]",
                                           "delivery publish REQUEST_ID PROJECT_ID DEVICE_ID CREDENTIAL_ID TASK_ID BUILD_ID PACKAGE_SHA256",
-                                          "delivery show DELIVERY_ID",
+                                          "delivery show DELIVERY_ID", "delivery revoke REQUEST_ID DELIVERY_ID",
                                           "inbox", "inbox clear CONFIRM", "model ledger PROJECT_ID",
                                           "model reconcile REQUEST_ID CHARGE_NANO_USD INPUT OUTPUT CACHED", "stop"]})
                 case []:

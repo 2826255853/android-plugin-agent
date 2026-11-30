@@ -63,7 +63,7 @@ def _version(value: Any, field: str) -> tuple[tuple[int, str], ...]:
     return tuple((len(part), part) for part in text.split("."))
 
 
-def _validate(value: dict) -> None:
+def validate(value: dict) -> None:
     require(_integer(value.get("deliveryVersion"), "deliveryVersion", 0, 2**31 - 1) == 1,
             "UNSUPPORTED_SCHEMA_VERSION")
     kind = _string(value.get("type"), "type")
@@ -116,12 +116,12 @@ def _validate(value: dict) -> None:
 
 def _receipt(value: Any) -> None:
     require(_object(value).get("type") == "delivery.receipt")
-    _validate(value)
+    validate(value)
 
 
 def parse(raw: str | bytes) -> dict:
     value = parse_json(raw)
-    _validate(value)
+    validate(value)
     return value
 
 

@@ -31,7 +31,7 @@ python scripts/plugin_delivery.py --store <任务库目录> export-candidate <�
 
 - 发布沿用 C.7 的 SHA-256 快照查询逻辑，以明确的构建序号取出 SQLite 保存的原 ZIP，核对项目、任务、已确认规格版本和摘要。存在确认事件绑定时，复核报告与任务仓储中的绑定。回执的插件身份、宿主 API 范围和清单摘要来自该 ZIP。
 - 复核静态检查、确定性打包及回读、隔离构建、隔离测试和 Chromium 交互结果。缺少成功快照或必需检查时返回 `BUILD_NOT_AVAILABLE`，构建或规格绑定冲突返回 `DELIVERY_BINDING_MISMATCH`。不存在、过期或属于另一设备的配对凭据返回 `AUTH_REQUIRED`，撤销或轮换的旧凭据返回 `DEVICE_REVOKED`。
-- SQLite 在同一事务提交发布请求、回执、构建引用和 `offered` 状态。导出按记录取回绑定构建中的字节并复核摘要，构建记录仍保持 `built / deliverable: false`。D.3 接入设备端查询与下载，后续 D.4–D.7 接入暂存、审阅和安装。
+- SQLite 在同一事务提交发布请求、回执、构建引用和 `offered` 状态。导出按记录取回绑定构建中的字节并复核摘要，构建记录仍保持 `built / deliverable: false`。已发布的有效候选可经接收服务查询和分段下载，可由电脑控制台撤销。[阶段 D.3 候选包查询与下载](阶段D.3候选包查询与下载.md)
 
 ## 复现验收
 

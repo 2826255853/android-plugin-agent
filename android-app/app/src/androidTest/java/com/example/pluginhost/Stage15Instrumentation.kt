@@ -20,13 +20,26 @@ class Stage15Instrumentation : Instrumentation() {
     private val failures = mutableListOf<String>()
     private val output = StringBuilder()
     private lateinit var sandbox: Sandbox
+    private var arguments: Bundle? = null
 
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
+        this.arguments = arguments
         start()
     }
 
     override fun onStart() {
+        val testArguments = arguments
+        if (testArguments?.containsKey("stageD3Project") == true) {
+            val outcome = runCatching { verifyCandidateDownload(targetContext, testArguments) }
+            val summary = outcome.fold(
+                onSuccess = { "STAGE D.3 PASSED: $it" },
+                onFailure = { "STAGE D.3 FAILED: ${it.javaClass.simpleName}: ${it.message}" },
+            )
+            finish(if (outcome.isSuccess) Activity.RESULT_OK else Activity.RESULT_CANCELED,
+                Bundle().apply { putString("stream", "\n$summary\n") })
+            return
+        }
         sandbox = Sandbox(targetContext)
         try {
             val matrix = JSONObject(context.assets.open("stage15/matrix.json").bufferedReader().use { it.readText() })
