@@ -14,6 +14,9 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
@@ -28,6 +31,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -41,6 +45,67 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import org.json.JSONObject
+
+@Composable
+internal fun DesktopCandidatePanel(session: DesktopConversationSession, canConnect: Boolean, onDismiss: () -> Unit) {
+    val maxHeight = (LocalConfiguration.current.screenHeightDp * 0.60f).dp
+    val listState = rememberLazyListState()
+    val firstPending = session.candidates.firstOrNull { it.pending }?.key
+    LaunchedEffect(firstPending) { if (firstPending != null) listState.scrollToItem(0) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("项目候选包") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                session.candidateNotice?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                if (!canConnect) Text("请连接此项目关联的电脑。")
+                if (session.candidates.isEmpty()) Text(if (session.busy) "正在读取候选包…" else "此项目暂无候选包。")
+                LazyColumn(Modifier.heightIn(max = maxHeight), state = listState,
+                    verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    items(session.candidates, key = { it.key }) { item ->
+                        val endpoint = session.link?.endpoint?.takeIf { it.fingerprint == item.fingerprint }
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text("${item.receipt.getString("pluginName")} · ${item.receipt.getString("pluginVersion")}",
+                                style = MaterialTheme.typography.titleMedium)
+                            Text("来源电脑 ${endpoint?.address ?: item.fingerprint}", style = MaterialTheme.typography.bodySmall)
+                            if (endpoint != null) {
+                                Text("证书指纹 ${item.fingerprint}", style = MaterialTheme.typography.bodySmall)
+                            }
+                            val status = when (item.state) {
+                                "transferred" -> "已收齐，待校验"
+                                "cancelled" -> "已取消"
+                                "expired" -> "已过期"
+                                "revoked" -> "已撤销"
+                                else -> when {
+                                    item.key == session.downloadingCandidate -> "正在下载"
+                                    item.state == "interrupted" || item.requestId != null || item.offset > 0 -> "可续传"
+                                    else -> "待下载"
+                                }
+                            }
+                            Text(status)
+                            if (item.pending) {
+                                Text("已暂存 ${item.offset} / ${item.size} 字节", style = MaterialTheme.typography.bodySmall)
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    if (item.state != "transferred") {
+                                        Button(enabled = canConnect && !session.busy,
+                                            onClick = { session.downloadCandidate(item) }) {
+                                            Text(if (status == "可续传") "继续下载" else "下载")
+                                        }
+                                    }
+                                    TextButton(onClick = { session.cancelCandidate(item) }) { Text("取消下载") }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = canConnect && !session.busy, onClick = session::refreshCandidates) { Text("刷新候选包") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("返回会话") } },
+    )
+}
 
 @Composable
 internal fun DesktopDialogueState(event: JSONObject, rejected: Boolean) {

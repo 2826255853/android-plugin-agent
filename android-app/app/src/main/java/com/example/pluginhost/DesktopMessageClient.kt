@@ -185,6 +185,119 @@ internal class DesktopMessageClient {
         ) invalidResponse()
     }
 
+    fun queryCandidates(
+        endpoint: DesktopEndpoint,
+        credential: DesktopCredential,
+        scope: DeliveryProtocol.Scope,
+        after: String,
+    ): JSONObject {
+        val request = deliveryEnvelope("query", scope.projectId).put("after", after).put("limit", 20)
+        val page = postDelivery(endpoint, credential, request)
+        deliveryValidation { DeliveryProtocol.checkPage(page, request, scope, System.currentTimeMillis() * 1000) }
+        return page
+    }
+
+    fun lookupCandidate(
+        endpoint: DesktopEndpoint,
+        credential: DesktopCredential,
+        scope: DeliveryProtocol.Scope,
+        deliveryId: String,
+    ): JSONObject {
+        val request = deliveryEnvelope("lookup", scope.projectId).put("deliveryId", deliveryId)
+        val response = postDelivery(endpoint, credential, request)
+        deliveryValidation {
+            DeliveryProtocol.checkSingleReceipt(response, request, scope, System.currentTimeMillis() * 1000)
+        }
+        return response.getJSONObject("receipt")
+    }
+
+    fun downloadCandidateSegment(
+        endpoint: DesktopEndpoint,
+        credential: DesktopCredential,
+        receipt: JSONObject,
+        offset: Long,
+        length: Int,
+        requestId: String,
+    ): ByteArray {
+        val id = receipt.getString("deliveryId")
+        val sha256 = receipt.getString("packageSha256")
+        val request = deliveryEnvelope("download", receipt.getString("projectId"), requestId)
+            .put("deliveryId", id).put("packageSha256", sha256).put("offset", offset).put("length", length)
+        deliveryValidation { DeliveryProtocol.checkSegment(request, receipt) }
+        val wire = deliveryWire(endpoint, credential, request) { headers ->
+            val end = offset + length - 1
+            val size = receipt.getLong("sizeBytes")
+            if (headers["content-type"] != "application/octet-stream" ||
+                headers["content-length"] != length.toString() ||
+                headers["content-range"] != "bytes $offset-$end/$size" ||
+                headers["etag"] != "\"$sha256\"" || headers["x-delivery-id"] != id ||
+                headers["x-delivery-request-id"] != requestId
+            ) invalidResponse()
+            length
+        }
+        if (wire.status != 206) {
+            deliveryResponse(wire, request)
+            invalidResponse()
+        }
+        return wire.bytes
+    }
+
+    private fun deliveryEnvelope(action: String, projectId: String, requestId: String = UUID.randomUUID().toString()) =
+        JSONObject().put("deliveryVersion", 1).put("type", "delivery.$action")
+            .put("requestId", requestId).put("projectId", projectId)
+
+    private fun postDelivery(
+        endpoint: DesktopEndpoint,
+        credential: DesktopCredential,
+        request: JSONObject,
+    ): JSONObject = deliveryResponse(deliveryWire(endpoint, credential, request), request)
+
+    private fun deliveryWire(
+        endpoint: DesktopEndpoint,
+        credential: DesktopCredential,
+        request: JSONObject,
+        segmentLength: ((Map<String, String>) -> Int)? = null,
+    ): WireResponse {
+        val raw = request.toString()
+        DeliveryProtocol.parse(raw)
+        return postWire(endpoint, "/v1/delivery/${request.getString("type").substringAfter('.')}",
+            raw, credential.token, credential.id, segmentLength = segmentLength)
+    }
+
+    private fun deliveryResponse(wire: WireResponse, request: JSONObject): JSONObject {
+        val response = deliveryValidation { DeliveryProtocol.parse(wire.json()) }
+        if (response.optString("requestId") != request.getString("requestId")) invalidResponse()
+        if (response.getString("type") == "delivery.error") {
+            val code = response.getString("code")
+            val expected = when (code) {
+                "AUTH_REQUIRED" -> 401
+                "DEVICE_REVOKED" -> 403
+                "DELIVERY_NOT_FOUND" -> 404
+                "REQUEST_ID_CONFLICT", "DELIVERY_BINDING_MISMATCH" -> 409
+                "DELIVERY_REVOKED", "DELIVERY_EXPIRED" -> 410
+                "PAYLOAD_TOO_LARGE" -> 413
+                "DELIVERY_RANGE_INVALID" -> 416
+                "RATE_LIMITED" -> 429
+                "INTERNAL_ERROR" -> 500
+                else -> 400
+            }
+            if (wire.status != expected) invalidResponse()
+            val retryAfter = wire.headers["retry-after"]?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+            throw DesktopFailure(code, wire.status in setOf(429, 500), retryAfter)
+        }
+        if (wire.status != 200) invalidResponse()
+        return response
+    }
+
+    private fun <T> deliveryValidation(action: () -> T): T = try {
+        action()
+    } catch (failure: MessageProtocol.ProtocolException) {
+        when (failure.code) {
+            "DELIVERY_EXPIRED", "DELIVERY_BINDING_MISMATCH" -> throw DesktopFailure(failure.code)
+            else -> invalidResponse()
+        }
+    }
+
     private fun dialogueEnvelope(type: String, device: DesktopDevice, projectId: String, sessionId: String) =
         JSONObject().put("dialogueVersion", 1).put("deviceId", device.id).put("projectId", projectId)
             .put("sessionId", sessionId).put("type", type)
@@ -268,11 +381,32 @@ internal class DesktopMessageClient {
         credentialId: String? = null,
         responseTimeout: Int = 15_000,
     ): Pair<Int, String> {
+        val wire = postWire(endpoint, path, json, token, credentialId, responseTimeout)
+        return wire.status to wire.json()
+    }
+
+    private class WireResponse(val status: Int, val headers: Map<String, String>, val bytes: ByteArray) {
+        fun json(): String = try {
+            Charsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString()
+        } catch (_: CharacterCodingException) {
+            throw DesktopFailure("DESKTOP_RESPONSE", retryable = true)
+        }
+    }
+
+    private fun postWire(
+        endpoint: DesktopEndpoint,
+        path: String,
+        json: String,
+        token: String? = null,
+        credentialId: String? = null,
+        responseTimeout: Int = 15_000,
+        segmentLength: ((Map<String, String>) -> Int)? = null,
+    ): WireResponse {
         val body = json.toByteArray(Charsets.UTF_8)
         val pin = PinnedCertificate(endpoint.fingerprint)
         val ssl = SSLContext.getInstance("TLS").apply { init(null, arrayOf(pin), null) }
         var handshakeComplete = false
-        val (status, response) = try {
+        return try {
             Socket(Proxy.NO_PROXY).use { tcp ->
                 val ip = InetAddress.getByAddress(endpoint.host.split('.').map { it.toInt().toByte() }.toByteArray())
                 tcp.connect(InetSocketAddress(ip, endpoint.port), 5_000)
@@ -297,7 +431,7 @@ internal class DesktopMessageClient {
                     val input = DataInputStream(BufferedInputStream(tls.inputStream))
                     val first = input.readUnsignedByte()
                     tls.soTimeout = 5_000
-                    readResponse(input, first)
+                    readResponse(input, first, segmentLength)
                 }
             }
         } catch (_: SocketTimeoutException) {
@@ -307,17 +441,18 @@ internal class DesktopMessageClient {
         } catch (_: SSLException) {
             if (pin.rejected) throw DesktopFailure("SERVER_IDENTITY_MISMATCH")
             throw DesktopFailure(if (handshakeComplete) "DESKTOP_INTERRUPTED" else "DESKTOP_TLS", retryable = true)
-        } catch (_: CharacterCodingException) {
-            throw DesktopFailure("DESKTOP_RESPONSE", retryable = true)
         } catch (_: SocketException) {
             throw DesktopFailure(if (handshakeComplete) "DESKTOP_INTERRUPTED" else "DESKTOP_UNREACHABLE", retryable = true)
         } catch (_: IOException) {
             throw DesktopFailure("DESKTOP_UNREACHABLE", retryable = true)
         }
-        return status to response
     }
 
-    private fun readResponse(input: DataInputStream, first: Int): Pair<Int, String> {
+    private fun readResponse(
+        input: DataInputStream,
+        first: Int,
+        segmentLength: ((Map<String, String>) -> Int)?,
+    ): WireResponse {
         val statusLine = readLine(input, first)
         val status = Regex("HTTP/1\\.[01] ([1-5][0-9]{2})(?: .*)?")
             .matchEntire(statusLine)?.groupValues?.get(1)?.toInt() ?: invalidResponse()
@@ -325,15 +460,20 @@ internal class DesktopMessageClient {
         repeat(24) {
             val line = readLine(input)
             if (line.isEmpty()) {
-                val length = headers["content-length"]?.toIntOrNull() ?: invalidResponse()
-                if (length !in 1..MessageProtocol.MAX_REQUEST_BYTES || "transfer-encoding" in headers ||
-                    "content-encoding" in headers ||
-                    headers["content-type"]?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT) != "application/json"
-                ) invalidResponse()
+                if ("transfer-encoding" in headers || "content-encoding" in headers) invalidResponse()
+                val length = if (status == 206) {
+                    segmentLength?.invoke(headers) ?: invalidResponse()
+                } else {
+                    if (headers["content-type"]?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT) != "application/json") {
+                        invalidResponse()
+                    }
+                    headers["content-length"]?.toIntOrNull()?.takeIf { it in 1..MessageProtocol.MAX_REQUEST_BYTES }
+                        ?: invalidResponse()
+                }
                 val bytes = ByteArray(length)
                 input.readFully(bytes)
-                val json = Charsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString()
-                return status to json
+                if (status == 206 && input.read() != -1) invalidResponse()
+                return WireResponse(status, headers, bytes)
             }
             val name = line.substringBefore(':').lowercase(Locale.ROOT)
             if (':' !in line || headers.put(name, line.substringAfter(':').trim()) != null) invalidResponse()

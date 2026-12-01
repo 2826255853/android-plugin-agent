@@ -8,7 +8,9 @@ import androidx.compose.runtime.setValue
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -17,10 +19,12 @@ import org.json.JSONObject
 internal class DesktopConversationSession private constructor(context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val store = DesktopConversationStore(context)
+    private val candidateStore = DesktopCandidateStore(context)
     private val pairingStore = DesktopPairingStore(context)
     private val client = DesktopMessageClient()
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
     private var started = false
+    private var candidateExpiry: Job? = null
 
     var projects by mutableStateOf<List<DesktopProject>>(emptyList())
         private set
@@ -33,6 +37,12 @@ internal class DesktopConversationSession private constructor(context: Context) 
     var rejectedDialogues by mutableStateOf<Set<String>>(emptySet())
         private set
     var dialogueNotice by mutableStateOf<String?>(null)
+        private set
+    var candidates by mutableStateOf<List<DesktopCandidate>>(emptyList())
+        private set
+    var candidateNotice by mutableStateOf<String?>(null)
+        private set
+    var downloadingCandidate by mutableStateOf<String?>(null)
         private set
     var link by mutableStateOf<DesktopLink?>(null)
         private set
@@ -54,7 +64,12 @@ internal class DesktopConversationSession private constructor(context: Context) 
             if (!started) {
                 projects = io { store.projects() }
                 device = io { pairingStore.device() }
-                link = io { pairingStore.read()?.link }
+                link = io {
+                    val pairing = pairingStore.read()
+                    candidateStore.reconcilePairing(pairing)
+                    pairing?.link
+                }
+                scheduleCandidateExpiry()
                 started = true
                 if (drain(includeRetries = false)) return@work
             }
@@ -72,28 +87,38 @@ internal class DesktopConversationSession private constructor(context: Context) 
             val newLink = DesktopLink(endpoint)
             io {
                 val credential = client.pair(endpoint, identity, code)
-                pairingStore.save(DesktopPairing(newLink, credential))
+                val pairing = DesktopPairing(newLink, credential)
+                pairingStore.save(pairing)
+                candidateStore.reconcilePairing(pairing)
             }
             link = newLink
             connection = "CONNECTED"
+            scheduleCandidateExpiry()
         } finally {
             pairing = false
         }
         drain(includeRetries = true)
+        syncCandidates()
     }
 
     fun updateAddress(address: String) = work {
         val current = link ?: return@work
         if (current.blockedReason != null) return@work
         val endpoint = DesktopEndpoint.parse(address, current.endpoint.fingerprint)
-        if (verifyLink(current, endpoint)) drain(includeRetries = true)
+        if (verifyLink(current, endpoint)) {
+            drain(includeRetries = true)
+            syncCandidates()
+        }
     }
 
     fun openProject(selected: DesktopProject) = work {
         messages = io { store.messages(selected.id) }
         dialogueHeads = io { store.dialogueHeads(selected.id) }
         rejectedDialogues = io { store.rejectedDialogues(selected.id) }
+        candidates = emptyList()
+        candidateNotice = null
         project = selected
+        syncCandidates()
     }
 
     fun closeProject() {
@@ -102,6 +127,8 @@ internal class DesktopConversationSession private constructor(context: Context) 
         dialogueHeads = emptyMap()
         rejectedDialogues = emptySet()
         dialogueNotice = null
+        candidates = emptyList()
+        candidateNotice = null
     }
 
     fun createProject(name: String, firstMessage: String? = null, onSaved: () -> Unit) = work {
@@ -112,12 +139,15 @@ internal class DesktopConversationSession private constructor(context: Context) 
         val created = io { store.createProject(title, endpoint.fingerprint, firstMessage) }
         projects = listOf(created) + projects
         messages = emptyList()
+        candidates = emptyList()
+        candidateNotice = null
         project = created
         onSaved()
         if (firstMessage != null) {
             refreshMessages()
             drain(includeRetries = false)
         }
+        syncCandidates()
     }
 
     fun enqueue(body: String, onSaved: () -> Unit) = work {
@@ -140,6 +170,170 @@ internal class DesktopConversationSession private constructor(context: Context) 
     }
 
     fun refreshDialogue() = work { syncDialogue() }
+
+    fun refreshCandidates() = work { syncCandidates() }
+
+    fun downloadCandidate(candidate: DesktopCandidate) = work {
+        val selected = project ?: return@work
+        val current = link ?: return@work
+        val identity = device ?: return@work
+        if (current.blockedReason != null || selected.fingerprint != current.endpoint.fingerprint ||
+            candidates.none { it.key == candidate.key && it.pending && it.state != "transferred" }
+        ) return@work
+        downloadingCandidate = candidate.key
+        candidateNotice = null
+        try {
+            val credential = io { candidateCredential(candidate) }
+            val context = DeliveryProtocol.Scope(selected.fingerprint, identity.id, credential.id, selected.id)
+            var staged = io {
+                requireNetwork(current.endpoint)
+                val receipt = client.lookupCandidate(current.endpoint, credential, context, candidate.id)
+                candidateStore.observe(receipt)
+                candidateStore.reconcile(candidate.key)
+            }
+            while (staged.pending && staged.state != "transferred") {
+                staged = io {
+                    val prepared = candidateStore.prepareSegment(candidate.key)
+                    val length = DesktopCandidateStore.segmentLength(prepared)
+                    val bytes = client.downloadCandidateSegment(current.endpoint, credential, prepared.receipt,
+                        prepared.offset, length, requireNotNull(prepared.requestId))
+                    candidateStore.commitSegment(prepared, bytes)
+                }
+                loadCandidates(selected)
+            }
+        } catch (failure: DesktopFailure) {
+            handleCandidateFailure(current, selected, candidate, failure)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            io { candidateStore.interrupt(candidate.key) }
+            if (project == selected) candidateNotice = candidateFailureText("CANDIDATE_STORAGE")
+        } finally {
+            downloadingCandidate = null
+            scheduleCandidateExpiry()
+            loadCandidates(selected)
+        }
+    }
+
+    fun cancelCandidate(candidate: DesktopCandidate) {
+        val selected = project ?: return
+        if (candidates.none { it.key == candidate.key && it.pending }) return
+        scope.launch {
+            try {
+                io { candidateStore.finish(candidate.key, "cancel") }
+                loadCandidates(selected)
+                if (project == selected) candidateNotice = null
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                if (project == selected) candidateNotice = candidateFailureText("CANDIDATE_STORAGE")
+            } finally {
+                scheduleCandidateExpiry()
+            }
+        }
+    }
+
+    private fun candidateCredential(candidate: DesktopCandidate): DesktopCredential = credential().also {
+        if (it.id != candidate.credentialId) throw DesktopFailure("DELIVERY_BINDING_MISMATCH")
+    }
+
+    private suspend fun syncCandidates() {
+        val selected = project ?: return
+        val identity = device ?: return
+        loadCandidates(selected)
+        val current = link ?: return
+        if (current.endpoint.fingerprint != selected.fingerprint || current.blockedReason != null) return
+        candidateNotice = null
+        try {
+            val credential = io { credential() }
+            val context = DeliveryProtocol.Scope(selected.fingerprint, identity.id, credential.id, selected.id)
+            val missing = io {
+                requireNetwork(current.endpoint)
+                val local = candidateStore.list(selected.id).filter {
+                    it.pending && it.fingerprint == context.sourceFingerprint && it.credentialId == context.credentialId
+                }.associateBy { it.id }.toMutableMap()
+                var after = ""
+                do {
+                    val page = client.queryCandidates(current.endpoint, credential, context, after)
+                    val receipts = page.getJSONArray("receipts")
+                    for (index in 0 until receipts.length()) {
+                        val observed = candidateStore.observe(receipts.getJSONObject(index))
+                        after = observed.id
+                        local.remove(observed.id)
+                    }
+                } while (page.getBoolean("hasMore"))
+                local.values.toList()
+            }
+            // An omitted entry can be a pagination race. Require the direct lookup result.
+            for (candidate in missing) {
+                try {
+                    io { candidateStore.observe(client.lookupCandidate(current.endpoint, credential, context, candidate.id)) }
+                } catch (failure: DesktopFailure) {
+                    handleCandidateFailure(current, selected, candidate, failure, downloading = false)
+                    if (failure.pairingLost) return
+                }
+            }
+        } catch (failure: DesktopFailure) {
+            if (failure.pairingLost) blockPairing(current, failure.code)
+            if (project == selected) candidateNotice = candidateFailureText(failure.code)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            if (project == selected) candidateNotice = candidateFailureText("CANDIDATE_STORAGE")
+        } finally {
+            scheduleCandidateExpiry()
+            loadCandidates(selected)
+        }
+    }
+
+    private suspend fun handleCandidateFailure(
+        current: DesktopLink,
+        selected: DesktopProject,
+        candidate: DesktopCandidate,
+        failure: DesktopFailure,
+        downloading: Boolean = true,
+    ) {
+        if (failure.pairingLost) blockPairing(current, failure.code)
+        val state = io {
+            when (failure.code) {
+                "DELIVERY_EXPIRED" -> candidateStore.finish(candidate.key, "expire")
+                "DELIVERY_REVOKED" -> candidateStore.finish(candidate.key, "revoke")
+                else -> if ((downloading && failure.code != "RATE_LIMITED") || failure.retryAfterSeconds > 0) {
+                    candidateStore.interrupt(candidate.key, failure.retryAfterSeconds)
+                }
+            }
+            candidateStore.find(candidate.key)?.state
+        }
+        if (project == selected && state != "cancelled" &&
+            !(state in setOf("expired", "revoked") && failure.code == "INVALID_STATE")
+        ) candidateNotice = candidateFailureText(failure.code)
+    }
+
+    private suspend fun loadCandidates(selected: DesktopProject) {
+        val updated = io { candidateStore.list(selected.id) }
+        if (project == selected) {
+            candidates = updated.sortedWith(compareByDescending<DesktopCandidate> { it.pending }
+                .thenByDescending { it.receipt.getString("offeredAt") })
+        }
+    }
+
+    private fun scheduleCandidateExpiry() {
+        candidateExpiry?.cancel()
+        candidateExpiry = scope.launch {
+            try {
+                while (true) {
+                    val next = io { candidateStore.sweep() }
+                    project?.let { loadCandidates(it) }
+                    if (next == null) break
+                    delay((next - System.currentTimeMillis()).coerceIn(1, 60_000))
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                candidateNotice = candidateFailureText("CANDIDATE_STORAGE")
+            }
+        }
+    }
 
     fun submitDialogue(message: QueuedMessage, head: JSONObject, type: String, text: String? = null) = work {
         val selected = project ?: return@work
@@ -291,7 +485,12 @@ internal class DesktopConversationSession private constructor(context: Context) 
     private suspend fun blockPairing(current: DesktopLink, reason: String) {
         val blocked = current.copy(blockedReason = reason)
         link = blocked
-        io { pairingStore.save(DesktopPairing(blocked, null)) }
+        io {
+            val pairing = DesktopPairing(blocked, null)
+            pairingStore.save(pairing)
+            candidateStore.reconcilePairing(pairing)
+        }
+        scheduleCandidateExpiry()
     }
 
     private fun credential() = pairingStore.read()?.credential ?: throw DesktopFailure("PAIRING_REQUIRED")
@@ -342,6 +541,18 @@ private val DesktopFailure.pairingLost: Boolean
     get() = code in setOf("DEVICE_REVOKED", "AUTH_REQUIRED", "PAIRING_REQUIRED", "PAIRING_EXPIRED")
 
 private val dialogueRefreshErrors = setOf("STALE_EVENT", "EXPIRED_EVENT", "SPEC_MISMATCH", "INVALID_STATE")
+
+private fun candidateFailureText(code: String) = when (code) {
+    "DELIVERY_EXPIRED" -> "候选包已过期。"
+    "DELIVERY_REVOKED" -> "电脑已撤销候选包。"
+    "DELIVERY_NOT_FOUND" -> "电脑当前找不到此候选包。"
+    "DELIVERY_BINDING_MISMATCH" -> "候选回执与配对、项目或原回执不一致。"
+    "DELIVERY_RANGE_INVALID" -> "电脑拒绝了候选包的字节范围。"
+    "CANDIDATE_STORAGE" -> "无法读取或保存候选包暂存。"
+    "DESKTOP_INTERRUPTED", "DESKTOP_TIMEOUT" -> "候选包传输中断，可续传。"
+    "INTERNAL_ERROR", "RATE_LIMITED" -> "电脑暂时无法提供候选包，请稍后重试。"
+    else -> desktopFailureText(code)
+}
 
 internal fun desktopFailureText(code: String) = when (code) {
     "DESKTOP_ADDRESS" -> "请输入 HTTPS 地址、局域网 IPv4 和端口。"

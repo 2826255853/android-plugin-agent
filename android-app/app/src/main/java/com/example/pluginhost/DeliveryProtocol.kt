@@ -4,7 +4,7 @@ import org.json.JSONObject
 
 /** Stage D.1 candidate delivery v1. The caller supplies authenticated pairing context. */
 internal object DeliveryProtocol {
-    private const val MAX_SEGMENT_BYTES = 256L * 1024
+    const val MAX_SEGMENT_BYTES = 256 * 1024
     private const val MAX_PAGE = 20L
     private const val MAX_BUILD_ID = 9_007_199_254_740_991L
     private const val MAX_OFFER_AGE = 86_400_000_000L
@@ -87,7 +87,7 @@ internal object DeliveryProtocol {
             "delivery.query" -> number(value, "limit", 1, MAX_PAGE)
             "delivery.download" -> {
                 val offset = number(value, "offset", 0, LocalPluginStore.MAX_ZIP_BYTES - 1)
-                val length = number(value, "length", 1, MAX_SEGMENT_BYTES)
+                val length = number(value, "length", 1, MAX_SEGMENT_BYTES.toLong())
                 requireWire(offset + length <= LocalPluginStore.MAX_ZIP_BYTES, "DELIVERY_RANGE_INVALID")
             }
             "delivery.published", "delivery.found" -> receipt(value.optJSONObject("receipt"))
@@ -136,6 +136,14 @@ internal object DeliveryProtocol {
     }
 
     data class Scope(val sourceFingerprint: String, val deviceId: String, val credentialId: String, val projectId: String)
+
+    fun sameReceipt(a: JSONObject, b: JSONObject): Boolean = a.keys().asSequence().all { key ->
+        val first = a.get(key)
+        val second = b.get(key)
+        if (first is JSONObject && second is JSONObject) {
+            first.keys().asSequence().all { first.get(it) == second.get(it) }
+        } else first == second
+    }
 
     fun checkActiveReceipt(receipt: JSONObject, scope: Scope, nowMicros: Long) {
         requireWire(receipt.opt("type") == "delivery.receipt")

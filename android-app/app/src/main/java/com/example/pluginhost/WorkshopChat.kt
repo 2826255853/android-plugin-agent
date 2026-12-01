@@ -514,6 +514,7 @@ private fun WorkshopThread(
     LaunchedEffect(newest) { if (newest != null) scroll.scrollToItem(0) }
     val matches = session.link?.endpoint?.fingerprint == project.fingerprint
     val canConnect = matches && session.link?.blockedReason == null
+    var showCandidates by rememberSaveable(project.id) { mutableStateOf(false) }
     val canRetry = canConnect && messages.any { it.delivery == Delivery.QUEUED || it.delivery == Delivery.RETRYABLE }
     val hasReceipts = messages.any { it.delivery == Delivery.RECEIVED }
     val colors = MaterialTheme.colorScheme
@@ -522,6 +523,13 @@ private fun WorkshopThread(
         connectionProblem(session)?.let { WorkshopNotice(it) }
         session.notice?.let { WorkshopNotice(it) }
         session.dialogueNotice?.let { WorkshopNotice(it) }
+        TextButton(onClick = { showCandidates = true }, modifier = Modifier.padding(horizontal = 10.dp)) {
+            val active = session.candidates.count { it.pending }
+            Text(if (active == 0) "候选包" else "候选包 ($active)")
+        }
+        if (showCandidates) {
+            DesktopCandidatePanel(session, canConnect) { showCandidates = false }
+        }
         if (canRetry || hasReceipts) {
             Row(
                 Modifier.fillMaxWidth().padding(horizontal = 10.dp),
