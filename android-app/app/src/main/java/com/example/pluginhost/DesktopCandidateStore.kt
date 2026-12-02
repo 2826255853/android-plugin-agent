@@ -5,10 +5,13 @@ import android.content.Context
 import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 import java.io.RandomAccessFile
+import java.security.MessageDigest
 import java.util.UUID
 
 internal data class DesktopCandidate(
@@ -18,18 +21,21 @@ internal data class DesktopCandidate(
     val offset: Long,
     val requestId: String?,
     val retryAt: Long,
+    val capabilities: List<String>? = null,
+    val rejectionReason: String? = null,
 ) {
     val id get() = receipt.getString("deliveryId")
     val fingerprint get() = receipt.getString("sourceFingerprint")
     val credentialId get() = receipt.getString("credentialId")
     val size get() = receipt.getLong("sizeBytes")
     val expiresAt get() = DialogueProtocol.micros(receipt.getString("expiresAt"))
-    val pending get() = state in setOf("offered", "interrupted", "transferred")
+    val downloadable get() = state == "offered" || state == "interrupted"
+    val pending get() = downloadable || state == "transferred" || state == "verified"
 }
 
 /** Serializes file and database mutations, including expiry while a request is in flight. */
 internal class DesktopCandidateStore(context: Context) : SQLiteOpenHelper(
-    context, File(context.noBackupFilesDir, "desktop-candidates.db").absolutePath, null, 1,
+    context, File(context.noBackupFilesDir, "desktop-candidates.db").absolutePath, null, 2,
 ) {
     private val directory = File(context.noBackupFilesDir, "desktop-candidate-packages")
 
@@ -43,7 +49,8 @@ internal class DesktopCandidateStore(context: Context) : SQLiteOpenHelper(
             """
             CREATE TABLE candidates (
                 key TEXT PRIMARY KEY, project_id TEXT NOT NULL, receipt TEXT NOT NULL, state TEXT NOT NULL,
-                byte_offset INTEGER NOT NULL DEFAULT 0, request_id TEXT, retry_at INTEGER NOT NULL DEFAULT 0
+                byte_offset INTEGER NOT NULL DEFAULT 0, request_id TEXT, retry_at INTEGER NOT NULL DEFAULT 0,
+                capabilities TEXT, rejection_reason TEXT
             )
             """.trimIndent(),
         )
@@ -52,13 +59,20 @@ internal class DesktopCandidateStore(context: Context) : SQLiteOpenHelper(
             """
             CREATE TABLE candidate_events (
                 candidate_key TEXT NOT NULL REFERENCES candidates(key), event_id TEXT NOT NULL, action TEXT NOT NULL,
+                reason TEXT,
                 PRIMARY KEY (candidate_key, event_id)
             )
             """.trimIndent(),
         )
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) {
+            db.execSQL("ALTER TABLE candidates ADD COLUMN capabilities TEXT")
+            db.execSQL("ALTER TABLE candidates ADD COLUMN rejection_reason TEXT")
+            db.execSQL("ALTER TABLE candidate_events ADD COLUMN reason TEXT")
+        }
+    }
 
     @Synchronized
     fun list(projectId: String): List<DesktopCandidate> = rows("project_id = ?", arrayOf(projectId))
@@ -94,7 +108,7 @@ internal class DesktopCandidateStore(context: Context) : SQLiteOpenHelper(
         val file = packageFile(current)
         val length = file.length()
         if (length == current.offset) return current
-        if (length < current.offset && current.state == "transferred") throw DesktopFailure("CANDIDATE_STORAGE")
+        if (length < current.offset && !current.downloadable) throw DesktopFailure("CANDIDATE_STORAGE")
         // A write can survive a crash before its SQLite commit. Never resume from such a tail.
         if (length > current.offset) {
             truncate(file, current.offset)
@@ -108,7 +122,7 @@ internal class DesktopCandidateStore(context: Context) : SQLiteOpenHelper(
     @Synchronized
     fun prepareSegment(key: String): DesktopCandidate {
         val current = ready(key)
-        check(current.state == "offered" || current.state == "interrupted")
+        check(current.downloadable)
         if (current.retryAt > System.currentTimeMillis()) throw DesktopFailure("RATE_LIMITED")
         val prepared = current.copy(requestId = current.requestId ?: UUID.randomUUID().toString(), retryAt = 0)
         return if (current.state == "interrupted") transition(prepared, "resume") else save(prepared)
@@ -143,10 +157,63 @@ internal class DesktopCandidateStore(context: Context) : SQLiteOpenHelper(
     }
 
     @Synchronized
-    fun finish(key: String, action: String) {
+    fun verify(key: String, plugins: LocalPluginStore) {
+        val current = ready(key)
+        if (current.state != "transferred") throw DesktopFailure("INVALID_STATE")
+        val file = packageFile(current)
+        if (current.offset != current.size || !matchesArchive(file, current)) {
+            finish(key, "reject", "package_hash_mismatch")
+            return
+        }
+        val parsed = try {
+            plugins.inspectPackage(file)
+        } catch (failure: LocalPluginStore.ImportFailure) {
+            val reason = if (failure.code == "INCOMPATIBLE_HOST_API") "incompatible_host_api" else "invalid_package"
+            finish(key, "reject", reason)
+            return
+        } catch (_: IOException) {
+            finish(key, "reject", "invalid_package")
+            return
+        } catch (_: JSONException) {
+            finish(key, "reject", "invalid_package")
+            return
+        }
+        val receipt = current.receipt
+        val api = receipt.getJSONObject("hostApi")
+        if (parsed.id != receipt.getString("pluginId") || parsed.name != receipt.getString("pluginName") ||
+            parsed.version != receipt.getString("pluginVersion") || parsed.manifestSha256 != receipt.getString("manifestSha256") ||
+            parsed.minHostApi != api.getString("min") || parsed.maxHostApi != api.getString("max")
+        ) {
+            finish(key, "reject", "plugin_identity_mismatch")
+            return
+        }
+        transition(ready(key).copy(capabilities = parsed.capabilities.sorted()), "verify")
+    }
+
+    private fun matchesArchive(file: File, current: DesktopCandidate): Boolean {
+        if (!file.isFile || file.length() != current.size) return false
+        val digest = MessageDigest.getInstance("SHA-256")
+        var size = 0L
+        file.inputStream().use { input ->
+            val buffer = ByteArray(16 * 1024)
+            while (true) {
+                val count = input.read(buffer)
+                if (count < 0) break
+                size += count
+                if (size > current.size) return false
+                digest.update(buffer, 0, count)
+            }
+        }
+        return size == current.size &&
+            digest.digest().joinToString("") { "%02x".format(it) } == current.receipt.getString("packageSha256")
+    }
+
+    @Synchronized
+    fun finish(key: String, action: String, reason: String? = null) {
         val current = find(key) ?: return
         if (current.pending) {
-            transition(current.copy(offset = 0, requestId = null, retryAt = 0), action)
+            transition(current.copy(offset = 0, requestId = null, retryAt = 0, capabilities = null,
+                rejectionReason = reason), action, reason)
             remove(packageFile(current))
         }
     }
@@ -193,7 +260,7 @@ internal class DesktopCandidateStore(context: Context) : SQLiteOpenHelper(
         return current
     }
 
-    private fun pendingRows() = rows("state IN ('offered', 'interrupted', 'transferred')")
+    private fun pendingRows() = rows("state IN ('offered', 'interrupted', 'transferred', 'verified')")
 
     private fun rows(where: String, args: Array<String>? = null): List<DesktopCandidate> =
         readableDatabase.query("candidates", null, where, args, null, null, "key").use { cursor ->
@@ -204,6 +271,11 @@ internal class DesktopCandidateStore(context: Context) : SQLiteOpenHelper(
         getString(getColumnIndexOrThrow("key")), JSONObject(getString(getColumnIndexOrThrow("receipt"))),
         getString(getColumnIndexOrThrow("state")), getLong(getColumnIndexOrThrow("byte_offset")),
         getString(getColumnIndexOrThrow("request_id")), getLong(getColumnIndexOrThrow("retry_at")),
+        getString(getColumnIndexOrThrow("capabilities"))?.let { encoded ->
+            val entries = JSONArray(encoded)
+            List(entries.length(), entries::getString)
+        },
+        getString(getColumnIndexOrThrow("rejection_reason")),
     )
 
     private fun save(current: DesktopCandidate): DesktopCandidate {
@@ -211,8 +283,8 @@ internal class DesktopCandidateStore(context: Context) : SQLiteOpenHelper(
         return current
     }
 
-    private fun transition(current: DesktopCandidate, action: String): DesktopCandidate {
-        val event = newEvent(action)
+    private fun transition(current: DesktopCandidate, action: String, reason: String? = null): DesktopCandidate {
+        val event = newEvent(action, reason)
         val updated = current.copy(state = DeliveryProtocol.nextState(current.state, event))
         transaction { db ->
             db.insertOrThrow("candidate_events", null, event.values(current.key))
@@ -237,14 +309,18 @@ internal class DesktopCandidateStore(context: Context) : SQLiteOpenHelper(
         put("byte_offset", offset)
         put("request_id", requestId)
         put("retry_at", retryAt)
+        put("capabilities", capabilities?.let { JSONArray(it).toString() })
+        put("rejection_reason", rejectionReason)
     }
 
-    private fun newEvent(action: String) = DeliveryProtocol.StateEvent(UUID.randomUUID().toString(), "android", action)
+    private fun newEvent(action: String, reason: String? = null) =
+        DeliveryProtocol.StateEvent(UUID.randomUUID().toString(), "android", action, reason)
 
     private fun DeliveryProtocol.StateEvent.values(key: String) = ContentValues().apply {
         put("candidate_key", key)
         put("event_id", eventId)
         put("action", action)
+        put("reason", reason)
     }
 
     private fun packageFile(current: DesktopCandidate) =

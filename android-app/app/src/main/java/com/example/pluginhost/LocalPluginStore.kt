@@ -62,7 +62,7 @@ internal class LocalPluginStore(context: Context) {
                 }
             } ?: fail("PACKAGE_CORRUPT")
 
-            val parsed = validate(incoming)
+            val parsed = inspectPackage(incoming)
             val previous = list().firstOrNull { it.id == parsed.id }
             if (previous != null) {
                 if (compareVersions(parsed.version, previous.version) <= 0) fail("PLUGIN_VERSION_NOT_NEWER")
@@ -254,12 +254,14 @@ internal class LocalPluginStore(context: Context) {
         )
     }.getOrNull()
 
-    private data class Package(
+    data class Package(
         val id: String, val name: String, val version: String, val model: JSONObject,
         val entries: List<String>, val entry: String, val resources: List<String>, val capabilities: Set<String>,
+        val manifestSha256: String, val minHostApi: String, val maxHostApi: String,
     )
 
-    private fun validate(file: File): Package {
+    /** Read-only package inspection shared by the document picker and desktop candidate review. */
+    fun inspectPackage(file: File): Package {
         val centralDirectory = inspectCentralDirectory(file)
         val names = linkedMapOf<String, java.util.zip.ZipEntry>()
         var total = 0L
@@ -329,10 +331,12 @@ internal class LocalPluginStore(context: Context) {
             }
             validateReferences(zip, declared.keys)
         }
+        val api = manifest.getJSONObject("hostApi")
         return Package(
             manifest.getString("id"), manifest.getString("name"), manifest.getString("version"),
             manifest.getJSONObject("dataModel"), listOf("manifest.json") + declared.keys,
             manifest.getString("entry"), declared.keys.toList(), capabilities,
+            MessageProtocol.sha256Hex(raw), api.getString("min"), api.getString("max"),
         )
     }
 

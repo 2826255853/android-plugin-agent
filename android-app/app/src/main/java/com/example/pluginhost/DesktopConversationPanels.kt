@@ -35,6 +35,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.toArgb
@@ -42,6 +43,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import org.json.JSONObject
@@ -50,8 +52,20 @@ import org.json.JSONObject
 internal fun DesktopCandidatePanel(session: DesktopConversationSession, canConnect: Boolean, onDismiss: () -> Unit) {
     val maxHeight = (LocalConfiguration.current.screenHeightDp * 0.60f).dp
     val listState = rememberLazyListState()
+    var reviewKey by rememberSaveable { mutableStateOf<String?>(null) }
     val firstPending = session.candidates.firstOrNull { it.pending }?.key
     LaunchedEffect(firstPending) { if (firstPending != null) listState.scrollToItem(0) }
+    val project = session.project
+    val review = session.candidates.firstOrNull { it.key == reviewKey && it.state == "verified" }
+    if (project != null && review != null) {
+        val endpoint = session.link?.endpoint?.takeIf { it.fingerprint == review.fingerprint }
+        DesktopCandidateReview(project, review, endpoint?.address, maxHeight,
+            onReturn = { reviewKey = null }, onCancel = {
+                reviewKey = null
+                session.cancelCandidate(review)
+            })
+        return
+    }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("项目候选包") },
@@ -73,6 +87,8 @@ internal fun DesktopCandidatePanel(session: DesktopConversationSession, canConne
                             }
                             val status = when (item.state) {
                                 "transferred" -> "已收齐，待校验"
+                                "verified" -> "已校验，待确认"
+                                "rejected" -> "校验未通过"
                                 "cancelled" -> "已取消"
                                 "expired" -> "已过期"
                                 "revoked" -> "已撤销"
@@ -83,16 +99,28 @@ internal fun DesktopCandidatePanel(session: DesktopConversationSession, canConne
                                 }
                             }
                             Text(status)
+                            item.rejectionReason?.let { reason ->
+                                Text(candidateRejectionText(reason), color = MaterialTheme.colorScheme.error)
+                            }
                             if (item.pending) {
                                 Text("已暂存 ${item.offset} / ${item.size} 字节", style = MaterialTheme.typography.bodySmall)
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    if (item.state != "transferred") {
-                                        Button(enabled = canConnect && !session.busy,
-                                            onClick = { session.downloadCandidate(item) }) {
-                                            Text(if (status == "可续传") "继续下载" else "下载")
+                                when (item.state) {
+                                    "transferred" -> Button(enabled = !session.busy, onClick = {
+                                        reviewKey = item.key
+                                        session.verifyCandidate(item)
+                                    }) { Text("校验并审阅") }
+                                    "verified" -> Button(onClick = { reviewKey = item.key }) { Text("审阅候选包") }
+                                }
+                                if (item.state != "verified") {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        if (item.downloadable) {
+                                            Button(enabled = canConnect && !session.busy,
+                                                onClick = { session.downloadCandidate(item) }) {
+                                                Text(if (status == "可续传") "继续下载" else "下载")
+                                            }
                                         }
+                                        TextButton(onClick = { session.cancelCandidate(item) }) { Text("取消下载") }
                                     }
-                                    TextButton(onClick = { session.cancelCandidate(item) }) { Text("取消下载") }
                                 }
                             }
                         }
@@ -105,6 +133,60 @@ internal fun DesktopCandidatePanel(session: DesktopConversationSession, canConne
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("返回会话") } },
     )
+}
+
+@Composable
+private fun DesktopCandidateReview(
+    project: DesktopProject,
+    item: DesktopCandidate,
+    sourceAddress: String?,
+    maxHeight: Dp,
+    onReturn: () -> Unit,
+    onCancel: () -> Unit,
+) {
+    var importRequested by rememberSaveable(item.key) { mutableStateOf(false) }
+    val capabilities = requireNotNull(item.capabilities)
+    val receipt = item.receipt
+    AlertDialog(
+        onDismissRequest = onReturn,
+        title = { Text("审阅候选包") },
+        text = {
+            Column(
+                Modifier.heightIn(max = maxHeight).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text("项目 ${project.name}")
+                sourceAddress?.let { Text("来源电脑 $it") }
+                Text("证书指纹 ${item.fingerprint}", style = MaterialTheme.typography.bodySmall)
+                Text("${receipt.getString("pluginName")} · ${receipt.getString("pluginVersion")}",
+                    style = MaterialTheme.typography.titleMedium)
+                Text("包大小与 SHA-256 校验通过")
+                SelectionContainer {
+                    Text(receipt.getString("packageSha256"), style = MaterialTheme.typography.bodySmall)
+                }
+                Text("清单所需能力")
+                if (capabilities.isEmpty()) Text("无")
+                for (capability in capabilities) {
+                    Text(when (capability) {
+                        "data.read" -> "读取插件数据 (data.read)"
+                        "data.write" -> "写入插件数据 (data.write)"
+                        "ui.toast" -> "显示提示 (ui.toast)"
+                        else -> capability
+                    })
+                }
+                if (importRequested) Text("候选包已校验，当前版本尚未接入候选包安装。")
+            }
+        },
+        confirmButton = { Button(onClick = { importRequested = true }) { Text("导入") } },
+        dismissButton = { TextButton(onClick = onCancel) { Text("取消导入") } },
+    )
+}
+
+private fun candidateRejectionText(reason: String) = when (reason) {
+    "package_hash_mismatch" -> "ZIP 大小或 SHA-256 与交付回执不一致。"
+    "plugin_identity_mismatch" -> "插件清单摘要、身份、版本或 API 范围与交付回执不一致。"
+    "incompatible_host_api" -> "插件要求的宿主 API 版本不兼容（当前 ${LocalPluginStore.HOST_API}）。"
+    else -> "ZIP 未通过宿主的插件包检查。"
 }
 
 @Composable

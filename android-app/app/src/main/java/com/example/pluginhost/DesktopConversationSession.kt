@@ -20,6 +20,7 @@ internal class DesktopConversationSession private constructor(context: Context) 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val store = DesktopConversationStore(context)
     private val candidateStore = DesktopCandidateStore(context)
+    private val plugins = LocalPluginStore.applicationStore(context)
     private val pairingStore = DesktopPairingStore(context)
     private val client = DesktopMessageClient()
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
@@ -178,7 +179,7 @@ internal class DesktopConversationSession private constructor(context: Context) 
         val current = link ?: return@work
         val identity = device ?: return@work
         if (current.blockedReason != null || selected.fingerprint != current.endpoint.fingerprint ||
-            candidates.none { it.key == candidate.key && it.pending && it.state != "transferred" }
+            candidates.none { it.key == candidate.key && it.downloadable }
         ) return@work
         downloadingCandidate = candidate.key
         candidateNotice = null
@@ -191,7 +192,7 @@ internal class DesktopConversationSession private constructor(context: Context) 
                 candidateStore.observe(receipt)
                 candidateStore.reconcile(candidate.key)
             }
-            while (staged.pending && staged.state != "transferred") {
+            while (staged.downloadable) {
                 staged = io {
                     val prepared = candidateStore.prepareSegment(candidate.key)
                     val length = DesktopCandidateStore.segmentLength(prepared)
@@ -210,6 +211,24 @@ internal class DesktopConversationSession private constructor(context: Context) 
             if (project == selected) candidateNotice = candidateFailureText("CANDIDATE_STORAGE")
         } finally {
             downloadingCandidate = null
+            scheduleCandidateExpiry()
+            loadCandidates(selected)
+        }
+    }
+
+    fun verifyCandidate(candidate: DesktopCandidate) = work {
+        val selected = project ?: return@work
+        if (candidates.none { it.key == candidate.key && it.state == "transferred" }) return@work
+        candidateNotice = null
+        try {
+            io { candidateStore.verify(candidate.key, plugins) }
+        } catch (failure: DesktopFailure) {
+            if (project == selected) candidateNotice = candidateFailureText(failure.code)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            if (project == selected) candidateNotice = candidateFailureText("CANDIDATE_STORAGE")
+        } finally {
             scheduleCandidateExpiry()
             loadCandidates(selected)
         }
