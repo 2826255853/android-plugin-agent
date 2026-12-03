@@ -19,8 +19,7 @@ import org.json.JSONObject
 internal class DesktopConversationSession private constructor(context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val store = DesktopConversationStore(context)
-    private val candidateStore = DesktopCandidateStore(context)
-    private val plugins = LocalPluginStore.applicationStore(context)
+    private val candidateStore = DesktopCandidateStore(context, LocalPluginStore.applicationStore(context))
     private val pairingStore = DesktopPairingStore(context)
     private val client = DesktopMessageClient()
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
@@ -44,6 +43,8 @@ internal class DesktopConversationSession private constructor(context: Context) 
     var candidateNotice by mutableStateOf<String?>(null)
         private set
     var downloadingCandidate by mutableStateOf<String?>(null)
+        private set
+    var importingCandidate by mutableStateOf<String?>(null)
         private set
     var link by mutableStateOf<DesktopLink?>(null)
         private set
@@ -221,7 +222,7 @@ internal class DesktopConversationSession private constructor(context: Context) 
         if (candidates.none { it.key == candidate.key && it.state == "transferred" }) return@work
         candidateNotice = null
         try {
-            io { candidateStore.verify(candidate.key, plugins) }
+            io { candidateStore.verify(candidate.key) }
         } catch (failure: DesktopFailure) {
             if (project == selected) candidateNotice = candidateFailureText(failure.code)
         } catch (cancelled: CancellationException) {
@@ -234,8 +235,46 @@ internal class DesktopConversationSession private constructor(context: Context) 
         }
     }
 
+    fun importCandidate(candidate: DesktopCandidate) = work {
+        val selected = project ?: return@work
+        val current = link ?: return@work
+        val identity = device ?: return@work
+        if (current.blockedReason != null || selected.fingerprint != current.endpoint.fingerprint ||
+            candidates.none { it.key == candidate.key && it.state == "verified" }
+        ) return@work
+        importingCandidate = candidate.key
+        candidateNotice = null
+        try {
+            io {
+                if (candidateStore.canImport(candidate.key)) {
+                    val credential = candidateCredential(candidate)
+                    val context = DeliveryProtocol.Scope(selected.fingerprint, identity.id, credential.id, selected.id)
+                    requireNetwork(current.endpoint)
+                    val receipt = client.lookupCandidate(current.endpoint, credential, context, candidate.id)
+                    candidateStore.observe(receipt)
+                    candidateStore.importCandidate(candidate.key) {
+                        if (DialogueProtocol.micros(credential.expiresAt) <= System.currentTimeMillis() * 1000) {
+                            throw DesktopFailure("PAIRING_EXPIRED")
+                        }
+                    }
+                }
+            }
+        } catch (failure: DesktopFailure) {
+            handleCandidateFailure(current, selected, candidate, failure, downloading = false)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            if (project == selected) candidateNotice = candidateFailureText("CANDIDATE_STORAGE")
+        } finally {
+            importingCandidate = null
+            scheduleCandidateExpiry()
+            loadCandidates(selected)
+        }
+    }
+
     fun cancelCandidate(candidate: DesktopCandidate) {
         val selected = project ?: return
+        if (importingCandidate == candidate.key) return
         if (candidates.none { it.key == candidate.key && it.pending }) return
         scope.launch {
             try {

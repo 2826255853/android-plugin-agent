@@ -1,5 +1,6 @@
 package com.example.pluginhost
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.net.Uri
 import android.util.JsonReader
@@ -34,6 +35,13 @@ internal class LocalPluginStore(context: Context) {
         val rollbackVersion: String? = null,
     )
     class ImportFailure(val code: String) : Exception(code)
+    data class DeliveryInstall(val candidateKey: String, val packageSha256: String) {
+        val preferenceKey get() = "delivery-install:$candidateKey"
+    }
+
+    @Synchronized
+    fun hasCommittedDelivery(delivery: DeliveryInstall): Boolean =
+        prefs.getString(delivery.preferenceKey, null) == delivery.packageSha256
 
     @Synchronized
     fun list(): List<Installed> {
@@ -64,10 +72,7 @@ internal class LocalPluginStore(context: Context) {
 
             val parsed = inspectPackage(incoming)
             val previous = list().firstOrNull { it.id == parsed.id }
-            if (previous != null) {
-                if (compareVersions(parsed.version, previous.version) <= 0) fail("PLUGIN_VERSION_NOT_NEWER")
-                if (!compatibleModel(previous, parsed.model)) fail("DATA_MODEL_INCOMPATIBLE")
-            }
+            checkUpdate(previous, parsed)
             // Validation only. The caller must obtain explicit update confirmation before install().
             return Installed(
                 parsed.id, parsed.name, parsed.version, incoming, parsed.entry, parsed.resources,
@@ -96,27 +101,56 @@ internal class LocalPluginStore(context: Context) {
             val records = list()
             val current = records.firstOrNull { it.id == pkg.id }
             if (current?.version != inspected.expectedVersion) fail("INSTALLATION_CHANGED")
-            if (current != null) {
-                if (compareVersions(pkg.version, current.version) <= 0) fail("PLUGIN_VERSION_NOT_NEWER")
-                if (!compatibleModel(current, pkg.model)) fail("DATA_MODEL_INCOMPATIBLE")
-            }
-            return switchInstall(pkg.id, current, records) { stage ->
-                ZipFile(candidate.directory).use { zip ->
-                    for (entry in pkg.entries) {
-                        val out = File(stage, entry)
-                        if (!out.canonicalPath.startsWith(stage.canonicalPath + File.separator)) fail("PACKAGE_ENTRY_INVALID")
-                        out.parentFile?.mkdirs()
-                        zip.getInputStream(zip.getEntry(entry)).use { input ->
-                            FileOutputStream(out).use { output -> input.copyTo(output) }
-                        }
-                    }
-                }
-                if (current != null && canRollbackModel(current.dataModel, pkg.model)) {
-                    copyResources(current, File(stage, PREVIOUS))
-                }
-            }
+            return installPackage(candidate.directory, pkg, current, records)
         } finally {
             candidate.directory.delete()
+        }
+    }
+
+    @Synchronized
+    fun installDelivery(file: File, delivery: DeliveryInstall, checkValidity: () -> Unit) {
+        if (hasCommittedDelivery(delivery)) return
+        val pkg = try {
+            inspectPackage(file)
+        } catch (failure: ImportFailure) {
+            throw failure
+        } catch (_: Exception) {
+            fail("PACKAGE_CORRUPT")
+        }
+        val records = list()
+        val current = records.firstOrNull { it.id == pkg.id }
+        installPackage(file, pkg, current, records, delivery, checkValidity)
+    }
+
+    private fun checkUpdate(current: Installed?, pkg: Package) {
+        if (current == null) return
+        if (compareVersions(pkg.version, current.version) <= 0) fail("PLUGIN_VERSION_NOT_NEWER")
+        if (!compatibleModel(current, pkg.model)) fail("DATA_MODEL_INCOMPATIBLE")
+    }
+
+    private fun installPackage(
+        file: File,
+        pkg: Package,
+        current: Installed?,
+        records: List<Installed>,
+        delivery: DeliveryInstall? = null,
+        checkValidity: () -> Unit = {},
+    ): Installed {
+        checkUpdate(current, pkg)
+        return switchInstall(pkg.id, current, records, delivery, checkValidity) { stage ->
+            ZipFile(file).use { zip ->
+                for (entry in pkg.entries) {
+                    val out = File(stage, entry)
+                    if (!out.canonicalPath.startsWith(stage.canonicalPath + File.separator)) fail("PACKAGE_ENTRY_INVALID")
+                    out.parentFile?.mkdirs()
+                    zip.getInputStream(zip.getEntry(entry)).use { input ->
+                        FileOutputStream(out).use { output -> input.copyTo(output) }
+                    }
+                }
+            }
+            if (current != null && canRollbackModel(current.dataModel, pkg.model)) {
+                copyResources(current, File(stage, PREVIOUS))
+            }
         }
     }
 
@@ -153,7 +187,15 @@ internal class LocalPluginStore(context: Context) {
         }
     }.toString()
 
-    private fun switchInstall(id: String, current: Installed?, records: List<Installed>, prepare: (File) -> Unit): Installed {
+    @SuppressLint("ApplySharedPref") // The index and delivery commit must reach disk before removing the backup.
+    private fun switchInstall(
+        id: String,
+        current: Installed?,
+        records: List<Installed>,
+        delivery: DeliveryInstall? = null,
+        checkValidity: () -> Unit = {},
+        prepare: (File) -> Unit,
+    ): Installed {
         val stage = File(root, ".stage-${System.nanoTime()}")
         val target = File(root, id)
         val backup = File(root, ".backup-$id-${System.nanoTime()}")
@@ -163,6 +205,13 @@ internal class LocalPluginStore(context: Context) {
             prepare(stage)
             val staged = readInstalled(stage, id)?.withRollbackVersion() ?: fail("PACKAGE_CORRUPT")
             if (File(stage, PREVIOUS).exists() && staged.rollbackVersion == null) fail("PACKAGE_CORRUPT")
+            if (delivery != null) {
+                FileOutputStream(File(stage, DELIVERY_MARKER)).use {
+                    it.write(delivery.candidateKey.toByteArray(Charsets.US_ASCII))
+                    it.fd.sync()
+                }
+            }
+            checkValidity()
             if (current != null) {
                 if (!target.renameTo(backup)) fail("PACKAGE_CORRUPT")
             } else if (target.exists()) {
@@ -172,13 +221,23 @@ internal class LocalPluginStore(context: Context) {
             switched = true
             val installed = staged.copy(directory = target)
             val json = indexJson(records.filterNot { it.id == id } + installed)
-            if (!prefs.edit().putString("items", json).commit()) fail("PACKAGE_CORRUPT")
+            val index = prefs.edit().putString("items", json)
+            if (delivery != null) index.putString(delivery.preferenceKey, delivery.packageSha256)
+            if (!index.commit()) {
+                // SharedPreferences publishes edits in memory even when the disk write fails.
+                if (delivery != null) {
+                    prefs.edit().remove(delivery.preferenceKey).putString("items", indexJson(records)).commit()
+                }
+                fail("PACKAGE_CORRUPT")
+            }
+            File(target, DELIVERY_MARKER).delete()
             backup.deleteRecursively()
             return installed
         } catch (e: Exception) {
             if (switched && !target.renameTo(stage)) target.deleteRecursively()
             if (backup.exists() && !target.exists()) backup.renameTo(target)
-            throw e as? ImportFailure ?: ImportFailure("PACKAGE_CORRUPT")
+            if (e is DesktopFailure || e is ImportFailure) throw e
+            throw ImportFailure("PACKAGE_CORRUPT")
         } finally {
             stage.deleteRecursively()
         }
@@ -439,6 +498,19 @@ internal class LocalPluginStore(context: Context) {
     }
 
     private fun recoverInterruptedInstall() {
+        // A candidate renamed into place before the index commit is still provisional.
+        // Remove it before inspecting backups so the previous install can be restored.
+        root.listFiles().orEmpty().filter { it.isDirectory && isPluginId(it.name) }.forEach { target ->
+            val marker = File(target, DELIVERY_MARKER)
+            if (marker.isFile) {
+                val key = marker.readText(Charsets.US_ASCII)
+                if (prefs.contains("delivery-install:$key")) {
+                    marker.delete()
+                } else {
+                    check(target.renameTo(File(root, ".stage-${System.nanoTime()}")))
+                }
+            }
+        }
         root.listFiles()?.forEach { file ->
             when {
                 file.name.startsWith(".backup-") -> {
@@ -541,6 +613,7 @@ internal class LocalPluginStore(context: Context) {
     }
 
     companion object {
+        private const val DELIVERY_MARKER = ".delivery-install"
         private var instance: LocalPluginStore? = null
 
         @Synchronized

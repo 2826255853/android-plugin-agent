@@ -48,6 +48,7 @@ class Stage15Instrumentation : Instrumentation() {
             val upgrades = matrix.getJSONObject("upgrades")
             for (name in upgrades.keys()) test(name) { verifyUpgrade(name, upgrades.getString(name)) }
             test("interrupted-install") { verifyRecovery() }
+            test("candidate-install-commit-recovery") { verifyCandidateInstallRecovery() }
             test("rollback-retains-data-and-rejects-stale-update") { verifyRollback() }
             test("rollback-rejects-damaged-snapshot") { verifyRollbackRejection("upgrade-same.zip", damage = true) }
             test("rollback-unavailable-after-compatible-schema-change") { verifyRollbackRejection("upgrade-optional.zip") }
@@ -319,6 +320,29 @@ class Stage15Instrumentation : Instrumentation() {
         check(LocalPluginStore(sandbox).list().single().version == plugin.version)
         check(!backup.exists() && !File(backup.parentFile, ".stage-12345").exists())
         check(!File(backup.parentFile, "incoming-12345.zip").exists())
+    }
+
+    private fun verifyCandidateInstallRecovery() {
+        val store = LocalPluginStore(sandbox)
+        val baseline = install(store, "upgrade-base.zip")
+        val backup = File(baseline.directory.parentFile, ".backup-${baseline.id}-12345")
+        check(baseline.directory.copyRecursively(backup))
+        val switched = install(store, "upgrade-same.zip")
+        val archive = fixture("upgrade-same.zip")
+        val delivery = LocalPluginStore.DeliveryInstall("a".repeat(64), MessageProtocol.sha256Hex(archive.readBytes()))
+        val marker = File(switched.directory, ".delivery-install")
+
+        marker.writeText(delivery.candidateKey)
+        val restarted = LocalPluginStore(sandbox)
+        check(restarted.list().single().version == baseline.version)
+        check(!restarted.hasCommittedDelivery(delivery) && !marker.exists() && !backup.exists())
+
+        restarted.installDelivery(archive, delivery) {}
+        marker.writeText(delivery.candidateKey)
+        val committed = LocalPluginStore(sandbox)
+        check(committed.hasCommittedDelivery(delivery) && !marker.exists())
+        check(committed.list().single().let { it.version == switched.version && it.rollbackVersion == baseline.version })
+        committed.installDelivery(archive, delivery) { error("A committed delivery must be reused") }
     }
 
     private fun verifyRollback() {

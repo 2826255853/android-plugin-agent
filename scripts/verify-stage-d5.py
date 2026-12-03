@@ -183,8 +183,7 @@ def acceptance(phone, home):
                          "读取插件数据 (data.read)", "写入插件数据 (data.write)")
             assert D4["staged"](phone, row) == raw
             event(phone, row, "verify")
-            phone.tap("导入")
-            phone.expect("候选包已校验，当前版本尚未接入候选包安装。")
+            phone.expect("导入", "取消导入")
             assert_no_installation(phone)
             phone.launch()
             phone.open_project(PROJECT)
@@ -198,7 +197,7 @@ def acceptance(phone, home):
             event(phone, row, "cancel")
             assert D4["absent"](phone, row)
             assert_no_installation(phone)
-            print("PASS review fields, import stays pending, restart, cancel and no installation", flush=True)
+            print("PASS review fields, restart before confirmation, cancel and no installation", flush=True)
             receiver.stop(*codes)
         finally:
             phone.adb("reverse", "--remove", route)

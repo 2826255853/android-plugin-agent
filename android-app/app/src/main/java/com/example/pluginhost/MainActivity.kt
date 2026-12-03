@@ -159,7 +159,7 @@ class MainActivity : ComponentActivity() {
                                                 }
                                             } catch (e: LocalPluginStore.ImportFailure) {
                                                 runOnUiThread {
-                                                    packageStatus = importError(e.code)
+                                                    packageStatus = pluginImportError(e.code)
                                                     candidate = null
                                                     packageBusy = false
                                                 }
@@ -168,15 +168,20 @@ class MainActivity : ComponentActivity() {
                                     } else packageBusy = false
                                 }
                             } catch (e: LocalPluginStore.ImportFailure) {
-                                runOnUiThread { packageStatus = importError(e.code); packageBusy = false }
+                                runOnUiThread { packageStatus = pluginImportError(e.code); packageBusy = false }
                             }
                         }
                     }
                 }
-                LaunchedEffect(Unit) {
-                    io.execute {
-                        val records = pluginStore.list()
-                        runOnUiThread { installed.addAll(records) }
+                LaunchedEffect(page) {
+                    if (page == HostPage.Plugins) {
+                        io.execute {
+                            val records = pluginStore.list()
+                            runOnUiThread {
+                                installed.clear()
+                                installed.addAll(records)
+                            }
+                        }
                     }
                 }
 
@@ -318,7 +323,7 @@ class MainActivity : ComponentActivity() {
                                         packageStatus = "更新完成：${result.name} ${result.version}"
                                     }
                                 } catch (e: LocalPluginStore.ImportFailure) {
-                                    runOnUiThread { packageStatus = importError(e.code); packageBusy = false }
+                                    runOnUiThread { packageStatus = pluginImportError(e.code); packageBusy = false }
                                 }
                             }
                         }) { Text("更新") } },
@@ -353,7 +358,7 @@ class MainActivity : ComponentActivity() {
                                             installed.clear()
                                             installed.addAll(records)
                                             packageBusy = false
-                                            packageStatus = "回退失败。${importError(e.code)}"
+                                            packageStatus = "回退失败。${pluginImportError(e.code)}"
                                         }
                                     }
                                 }
@@ -445,27 +450,6 @@ class MainActivity : ComponentActivity() {
             }.onFailure { completed.countDown() }
         }
         return runCatching { completed.await(30, TimeUnit.SECONDS) && succeeded.get() }.getOrDefault(false)
-    }
-
-    private fun importError(code: String) = when (code) {
-        "PACKAGE_CORRUPT" -> "插件包损坏或格式不支持。"
-        "PACKAGE_LIMIT_EXCEEDED" -> "插件包超过大小或解压限制。"
-        "PACKAGE_ENTRY_INVALID" -> "插件包包含不允许的路径或文件类型。"
-        "PACKAGE_DUPLICATE_ENTRY" -> "插件包包含重复文件。"
-        "MANIFEST_MISSING" -> "插件包缺少根目录 manifest.json。"
-        "MANIFEST_INVALID" -> "插件清单无效。"
-        "MANIFEST_VERSION_UNSUPPORTED" -> "插件清单版本暂不支持。"
-        "INCOMPATIBLE_HOST_API" -> "插件要求的宿主接口版本不兼容。"
-        "CAPABILITY_UNKNOWN" -> "插件声明了未知能力。"
-        "RESOURCE_MISSING" -> "插件缺少清单声明的资源。"
-        "RESOURCE_UNDECLARED" -> "插件包含未声明的资源。"
-        "RESOURCE_HASH_MISMATCH" -> "插件资源摘要校验失败。"
-        "RESOURCE_REFERENCE_INVALID" -> "插件页面引用了缺失或外部资源。"
-        "PLUGIN_VERSION_NOT_NEWER" -> "已安装相同或更新版本，未覆盖现有插件。"
-        "INSTALLATION_CHANGED" -> "安装状态已变化，请重新选择。"
-        "ROLLBACK_UNAVAILABLE" -> "没有可用的上一版本，现有插件保持不变。"
-        "DATA_MODEL_INCOMPATIBLE" -> "新版本的数据模型不兼容，现有插件保持不变。"
-        else -> "插件导入失败（$code）。"
     }
 
     private fun createPluginWebView(
@@ -784,4 +768,26 @@ class MainActivity : ComponentActivity() {
             """
         }
     }
+}
+
+internal fun pluginImportError(code: String) = when (code) {
+    "DELIVERY_ARCHIVE_CHANGED" -> "暂存 ZIP 大小或 SHA-256 与交付回执不一致。"
+    "PACKAGE_CORRUPT" -> "插件包损坏或格式不支持。"
+    "PACKAGE_LIMIT_EXCEEDED" -> "插件包超过大小或解压限制。"
+    "PACKAGE_ENTRY_INVALID" -> "插件包包含不允许的路径或文件类型。"
+    "PACKAGE_DUPLICATE_ENTRY" -> "插件包包含重复文件。"
+    "MANIFEST_MISSING" -> "插件包缺少根目录 manifest.json。"
+    "MANIFEST_INVALID" -> "插件清单无效。"
+    "MANIFEST_VERSION_UNSUPPORTED" -> "插件清单版本暂不支持。"
+    "INCOMPATIBLE_HOST_API" -> "插件要求的宿主接口版本不兼容。"
+    "CAPABILITY_UNKNOWN" -> "插件声明了未知能力。"
+    "RESOURCE_MISSING" -> "插件缺少清单声明的资源。"
+    "RESOURCE_UNDECLARED" -> "插件包含未声明的资源。"
+    "RESOURCE_HASH_MISMATCH" -> "插件资源摘要校验失败。"
+    "RESOURCE_REFERENCE_INVALID" -> "插件页面引用了缺失或外部资源。"
+    "PLUGIN_VERSION_NOT_NEWER" -> "已安装相同或更新版本，未覆盖现有插件。"
+    "INSTALLATION_CHANGED" -> "安装状态已变化，请重新选择。"
+    "ROLLBACK_UNAVAILABLE" -> "没有可用的上一版本，现有插件保持不变。"
+    "DATA_MODEL_INCOMPATIBLE" -> "新版本的数据模型不兼容，现有插件保持不变。"
+    else -> "插件导入失败（$code）。"
 }

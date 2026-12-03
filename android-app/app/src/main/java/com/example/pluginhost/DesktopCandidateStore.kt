@@ -23,6 +23,7 @@ internal data class DesktopCandidate(
     val retryAt: Long,
     val capabilities: List<String>? = null,
     val rejectionReason: String? = null,
+    val importError: String? = null,
 ) {
     val id get() = receipt.getString("deliveryId")
     val fingerprint get() = receipt.getString("sourceFingerprint")
@@ -31,11 +32,12 @@ internal data class DesktopCandidate(
     val expiresAt get() = DialogueProtocol.micros(receipt.getString("expiresAt"))
     val downloadable get() = state == "offered" || state == "interrupted"
     val pending get() = downloadable || state == "transferred" || state == "verified"
+    val deliveryInstall get() = LocalPluginStore.DeliveryInstall(key, receipt.getString("packageSha256"))
 }
 
 /** Serializes file and database mutations, including expiry while a request is in flight. */
-internal class DesktopCandidateStore(context: Context) : SQLiteOpenHelper(
-    context, File(context.noBackupFilesDir, "desktop-candidates.db").absolutePath, null, 2,
+internal class DesktopCandidateStore(context: Context, private val plugins: LocalPluginStore) : SQLiteOpenHelper(
+    context, File(context.noBackupFilesDir, "desktop-candidates.db").absolutePath, null, 3,
 ) {
     private val directory = File(context.noBackupFilesDir, "desktop-candidate-packages")
 
@@ -50,7 +52,7 @@ internal class DesktopCandidateStore(context: Context) : SQLiteOpenHelper(
             CREATE TABLE candidates (
                 key TEXT PRIMARY KEY, project_id TEXT NOT NULL, receipt TEXT NOT NULL, state TEXT NOT NULL,
                 byte_offset INTEGER NOT NULL DEFAULT 0, request_id TEXT, retry_at INTEGER NOT NULL DEFAULT 0,
-                capabilities TEXT, rejection_reason TEXT
+                capabilities TEXT, rejection_reason TEXT, import_error TEXT
             )
             """.trimIndent(),
         )
@@ -72,10 +74,12 @@ internal class DesktopCandidateStore(context: Context) : SQLiteOpenHelper(
             db.execSQL("ALTER TABLE candidates ADD COLUMN rejection_reason TEXT")
             db.execSQL("ALTER TABLE candidate_events ADD COLUMN reason TEXT")
         }
+        if (oldVersion < 3) db.execSQL("ALTER TABLE candidates ADD COLUMN import_error TEXT")
     }
 
     @Synchronized
-    fun list(projectId: String): List<DesktopCandidate> = rows("project_id = ?", arrayOf(projectId))
+    fun list(projectId: String): List<DesktopCandidate> =
+        rows("project_id = ?", arrayOf(projectId)).map(::recoverImport)
 
     @Synchronized
     fun find(key: String): DesktopCandidate? = rows("key = ?", arrayOf(key)).singleOrNull()
@@ -157,7 +161,7 @@ internal class DesktopCandidateStore(context: Context) : SQLiteOpenHelper(
     }
 
     @Synchronized
-    fun verify(key: String, plugins: LocalPluginStore) {
+    fun verify(key: String) {
         val current = ready(key)
         if (current.state != "transferred") throw DesktopFailure("INVALID_STATE")
         val file = packageFile(current)
@@ -190,6 +194,39 @@ internal class DesktopCandidateStore(context: Context) : SQLiteOpenHelper(
         transition(ready(key).copy(capabilities = parsed.capabilities.sorted()), "verify")
     }
 
+    @Synchronized
+    fun canImport(key: String): Boolean {
+        val current = find(key)?.let(::recoverImport) ?: return false
+        return current.state == "verified"
+    }
+
+    @Synchronized
+    fun importCandidate(key: String, checkPairingExpiry: () -> Unit) {
+        if (!canImport(key)) return
+        val current = ready(key)
+        val file = packageFile(current)
+        try {
+            if (current.offset != current.size || !matchesArchive(file, current)) {
+                throw LocalPluginStore.ImportFailure("DELIVERY_ARCHIVE_CHANGED")
+            }
+            plugins.installDelivery(file, current.deliveryInstall) {
+                if (current.expiresAt <= System.currentTimeMillis() * 1000) {
+                    throw DesktopFailure("DELIVERY_EXPIRED")
+                }
+                checkPairingExpiry()
+            }
+        } catch (failure: LocalPluginStore.ImportFailure) {
+            complete(current.copy(importError = failure.code), "reject", "import_failed")
+            return
+        }
+        recoverImport(current)
+    }
+
+    private fun recoverImport(current: DesktopCandidate): DesktopCandidate =
+        if (current.state == "verified" && plugins.hasCommittedDelivery(current.deliveryInstall)) {
+            complete(current, "commit_import")
+        } else current
+
     private fun matchesArchive(file: File, current: DesktopCandidate): Boolean {
         if (!file.isFile || file.length() != current.size) return false
         val digest = MessageDigest.getInstance("SHA-256")
@@ -210,18 +247,21 @@ internal class DesktopCandidateStore(context: Context) : SQLiteOpenHelper(
 
     @Synchronized
     fun finish(key: String, action: String, reason: String? = null) {
-        val current = find(key) ?: return
-        if (current.pending) {
-            transition(current.copy(offset = 0, requestId = null, retryAt = 0, capabilities = null,
-                rejectionReason = reason), action, reason)
-            remove(packageFile(current))
-        }
+        val current = find(key)?.let(::recoverImport) ?: return
+        if (current.pending) complete(current, action, reason)
+    }
+
+    private fun complete(current: DesktopCandidate, action: String, reason: String? = null): DesktopCandidate {
+        val result = transition(current.copy(offset = 0, requestId = null, retryAt = 0, capabilities = null,
+            rejectionReason = reason), action, reason)
+        remove(packageFile(current))
+        return result
     }
 
     @Synchronized
     fun reconcilePairing(pairing: DesktopPairing?) {
         val fingerprint = pairing?.link?.endpoint?.fingerprint
-        for (current in pendingRows()) {
+        for (current in pendingRows().map(::recoverImport).filter { it.pending }) {
             if (current.fingerprint != fingerprint || current.credentialId != pairing?.credential?.id) {
                 val action = when {
                     current.fingerprint != fingerprint -> "cancel"
@@ -238,7 +278,7 @@ internal class DesktopCandidateStore(context: Context) : SQLiteOpenHelper(
     fun sweep(): Long? {
         var next: Long? = null
         val keep = mutableSetOf<String>()
-        for (current in pendingRows()) {
+        for (current in pendingRows().map(::recoverImport).filter { it.pending }) {
             if (current.expiresAt <= System.currentTimeMillis() * 1000) {
                 finish(current.key, "expire")
             } else {
@@ -276,6 +316,7 @@ internal class DesktopCandidateStore(context: Context) : SQLiteOpenHelper(
             List(entries.length(), entries::getString)
         },
         getString(getColumnIndexOrThrow("rejection_reason")),
+        getString(getColumnIndexOrThrow("import_error")),
     )
 
     private fun save(current: DesktopCandidate): DesktopCandidate {
@@ -311,6 +352,7 @@ internal class DesktopCandidateStore(context: Context) : SQLiteOpenHelper(
         put("retry_at", retryAt)
         put("capabilities", capabilities?.let { JSONArray(it).toString() })
         put("rejection_reason", rejectionReason)
+        put("import_error", importError)
     }
 
     private fun newEvent(action: String, reason: String? = null) =

@@ -53,13 +53,21 @@ internal fun DesktopCandidatePanel(session: DesktopConversationSession, canConne
     val maxHeight = (LocalConfiguration.current.screenHeightDp * 0.60f).dp
     val listState = rememberLazyListState()
     var reviewKey by rememberSaveable { mutableStateOf<String?>(null) }
+    var resultKey by rememberSaveable { mutableStateOf<String?>(null) }
     val firstPending = session.candidates.firstOrNull { it.pending }?.key
     LaunchedEffect(firstPending) { if (firstPending != null) listState.scrollToItem(0) }
     val project = session.project
+    val result = session.candidates.firstOrNull { it.key == resultKey && it.hasImportResult }
+    if (result != null) {
+        DesktopCandidateResult(result, maxHeight) { resultKey = null }
+        return
+    }
     val review = session.candidates.firstOrNull { it.key == reviewKey && it.state == "verified" }
     if (project != null && review != null) {
         val endpoint = session.link?.endpoint?.takeIf { it.fingerprint == review.fingerprint }
-        DesktopCandidateReview(project, review, endpoint?.address, maxHeight,
+        DesktopCandidateReview(project, review, endpoint?.address, maxHeight, session.candidateNotice,
+            importing = session.importingCandidate == review.key, canImport = canConnect && !session.busy,
+            onImport = { session.importCandidate(review) },
             onReturn = { reviewKey = null }, onCancel = {
                 reviewKey = null
                 session.cancelCandidate(review)
@@ -88,7 +96,8 @@ internal fun DesktopCandidatePanel(session: DesktopConversationSession, canConne
                             val status = when (item.state) {
                                 "transferred" -> "已收齐，待校验"
                                 "verified" -> "已校验，待确认"
-                                "rejected" -> "校验未通过"
+                                "imported" -> "安装成功"
+                                "rejected" -> if (item.hasImportResult) "安装失败" else "校验未通过"
                                 "cancelled" -> "已取消"
                                 "expired" -> "已过期"
                                 "revoked" -> "已撤销"
@@ -99,8 +108,13 @@ internal fun DesktopCandidatePanel(session: DesktopConversationSession, canConne
                                 }
                             }
                             Text(status)
-                            item.rejectionReason?.let { reason ->
-                                Text(candidateRejectionText(reason), color = MaterialTheme.colorScheme.error)
+                            if (item.hasImportResult) {
+                                item.importError?.let { Text(pluginImportError(it), color = MaterialTheme.colorScheme.error) }
+                                TextButton(onClick = { resultKey = item.key }) { Text("查看安装结果") }
+                            } else {
+                                item.rejectionReason?.let { reason ->
+                                    Text(candidateRejectionText(reason), color = MaterialTheme.colorScheme.error)
+                                }
                             }
                             if (item.pending) {
                                 Text("已暂存 ${item.offset} / ${item.size} 字节", style = MaterialTheme.typography.bodySmall)
@@ -141,14 +155,17 @@ private fun DesktopCandidateReview(
     item: DesktopCandidate,
     sourceAddress: String?,
     maxHeight: Dp,
+    notice: String?,
+    importing: Boolean,
+    canImport: Boolean,
+    onImport: () -> Unit,
     onReturn: () -> Unit,
     onCancel: () -> Unit,
 ) {
-    var importRequested by rememberSaveable(item.key) { mutableStateOf(false) }
     val capabilities = requireNotNull(item.capabilities)
     val receipt = item.receipt
     AlertDialog(
-        onDismissRequest = onReturn,
+        onDismissRequest = { if (!importing) onReturn() },
         title = { Text("审阅候选包") },
         text = {
             Column(
@@ -174,11 +191,37 @@ private fun DesktopCandidateReview(
                         else -> capability
                     })
                 }
-                if (importRequested) Text("候选包已校验，当前版本尚未接入候选包安装。")
+                notice?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             }
         },
-        confirmButton = { Button(onClick = { importRequested = true }) { Text("导入") } },
-        dismissButton = { TextButton(onClick = onCancel) { Text("取消导入") } },
+        confirmButton = {
+            Button(enabled = canImport, onClick = onImport) { Text(if (importing) "正在导入…" else "导入") }
+        },
+        dismissButton = { TextButton(enabled = !importing, onClick = onCancel) { Text("取消导入") } },
+    )
+}
+
+private val DesktopCandidate.hasImportResult: Boolean
+    get() = state == "imported" || rejectionReason == "import_failed"
+
+@Composable
+private fun DesktopCandidateResult(item: DesktopCandidate, maxHeight: Dp, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (item.state == "imported") "安装成功" else "安装失败") },
+        text = {
+            Column(
+                Modifier.heightIn(max = maxHeight).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text("${item.receipt.getString("pluginName")} · ${item.receipt.getString("pluginVersion")}")
+                SelectionContainer { Text("交付 ID ${item.id}") }
+                SelectionContainer { Text("包 SHA-256 ${item.deliveryInstall.packageSha256}") }
+                item.importError?.let { Text(pluginImportError(it), color = MaterialTheme.colorScheme.error) }
+                if (item.state == "imported") Text("可在「我的插件」中打开已安装的插件。")
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("返回候选包") } },
     )
 }
 
