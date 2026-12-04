@@ -2,6 +2,10 @@
 
 ## 2026-12-04
 
+- **变更：** 在 `android-app/验证记录.md` 补记 Android 账号密码首个账号注册及后续登录的模拟器实测结果，并记录模拟器冷启动恢复过程。
+- **原因/影响：** 为近期账号密码功能补充实际设备验证证据。模拟器使用软件渲染恢复后，通过本机 TLS 接收服务完成注册、登录及设备凭据签发；测试密码未写入仓库。
+- **验证：** `:app:assembleDebug`、APK 安装及启动通过。Android API 37 模拟器上的 TLS 指纹校验、首个账号注册和后续登录成功；SQLite 仅有一条账号记录，密码为随机盐化 PBKDF2-HMAC-SHA256 校验值。服务正常停止，ADB 设备保持在线。真机和其他系统版本未验证。
+
 - **变更：** Android 电脑连接页改为本地账号注册/登录；接收服务在 `inbox.sqlite3` 保存账号随机盐及 PBKDF2-HMAC-SHA256 密码校验值，并在认证成功后签发设备凭据。更新消息协议解析器、Schema、账号认证回归夹具、A.4/电脑控制台/项目说明及本变更记录。
 - **原因/影响：** 手机用户不再需要手输一次性配对码并等待电脑逐次批准。密码仅经核验证书的 TLS 传输，数据库不保存明文密码。首个账号注册后，该接收服务只允许此账号登录，桌面旧审批协议保留以兼容既有回归场景。
 - **验证：** `python -m py_compile scripts/desktop_receiver.py scripts/message_protocol.py scripts/verify-account-auth.py scripts/verify-message-protocol.py`、`python scripts/verify-message-protocol.py`（11 个合法、6 个非法、4 个边界用例）、`python scripts/verify-account-auth.py`、JSON Schema JSON 语法检查、Android 目录下 `:app:assembleDebug`、`:app:assembleDebugAndroidTest` 和 `git diff --check` 通过。`python scripts/verify-stage-a2.py` 连续两次在 I/O 截止时间场景后读取控制台状态时收到空输出并失败，尚未定位；完整 A.2 回归未通过。当前环境没有 `adb`，未运行模拟器或真机验证。
