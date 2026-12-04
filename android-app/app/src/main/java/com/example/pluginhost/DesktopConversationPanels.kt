@@ -443,8 +443,7 @@ internal fun DesktopPairingForm(session: DesktopConversationSession, modifier: M
     ) {
         Text("电脑配对", style = MaterialTheme.typography.headlineSmall)
         Text(connectionText(session, developerMode))
-        Text(if (developerMode) "在电脑上启动接收服务，核对地址和证书指纹，再输入电脑显示的配对码。"
-            else "请填写电脑上显示的连接信息和六位配对码。")
+        Text("请将手机和电脑接入同一局域网，并填写电脑接收服务显示的地址和证书指纹。")
         session.device?.let {
             val label = if (developerMode) "本机设备 ID" else "手机核对编号"
             SelectionContainer { Text("$label ${it.id}", style = MaterialTheme.typography.bodySmall) }
@@ -474,6 +473,14 @@ internal fun DesktopPairingForm(session: DesktopConversationSession, modifier: M
             maxLines = 3,
             enabled = !session.busy,
         )
+        TextButton(enabled = !session.busy && address.isNotBlank() && fingerprint.isNotBlank(), onClick = {
+            focus.clearFocus()
+            session.testConnection(address, fingerprint)
+        }) { Text("测试局域网连接") }
+        val tested = session.testedEndpoint
+        if (tested != null && tested.address == address.trim() && tested.fingerprint.equals(fingerprint.trim(), ignoreCase = true)) {
+            Text("已连接到接收服务，电脑证书指纹匹配。", color = colors.primary)
+        }
         AndroidView(
             factory = { codeInput },
             modifier = Modifier.fillMaxWidth(),

@@ -15,10 +15,20 @@ from task_runtime import DEFAULT_STORE, digest, encoded
 
 
 DEFAULT_SPEC_STORE = Path(__file__).resolve().parents[1] / "desktop-spec" / "projects"
+PROJECT_ID = re.compile(r"[a-z][a-z0-9-]{2,63}")
+
+
+def project_ids(spec_store: Path, task_store: Path) -> list[str]:
+    projects = {path.name for path in spec_store.glob("*") if path.is_dir()}
+    database = task_store / "tasks.sqlite3"
+    if database.exists():
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+            projects.update(row[0] for row in db.execute("SELECT DISTINCT project_id FROM tasks"))
+    return sorted(project for project in projects if PROJECT_ID.fullmatch(project))
 
 
 def project_history(project_id: str, spec_store: Path, task_store: Path) -> dict[str, Any]:
-    if re.fullmatch(r"[a-z][a-z0-9-]{2,63}", project_id) is None:
+    if PROJECT_ID.fullmatch(project_id) is None:
         raise ValueError("INVALID_PROJECT_ID")
     project_dir = spec_store / project_id
     specs: dict[int, dict[str, Any]] = {}

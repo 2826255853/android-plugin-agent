@@ -16,7 +16,7 @@ import ssl
 import sys
 import threading
 from collections import deque
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -156,6 +156,10 @@ class Receiver:
             self.code = code, expires_at
             return {"pairingCode": code, "expiresAt": timestamp(expires_at),
                     "serverCertificateFingerprint": self.fingerprint}
+
+    def active_pairing_code(self) -> tuple[str, datetime] | None:
+        with self.lock:
+            return self.code if self.code and self.code[1] > now() else None
 
     def count_pairing_attempt(self) -> None:
         with self.lock:
@@ -780,6 +784,37 @@ def console(server: ReceiverServer) -> None:
             display({"error": "INTERNAL_ERROR"})
 
 
+@contextmanager
+def running_receiver(bind: str, port: int, *, model_provider: str = DEFAULT_MODEL_CONFIG.provider,
+                     model_budget_nano_usd: int | None = None, generation_task_store: Path = DEFAULT_TASK_STORE,
+                     generation_max_cost_micros: int = 1_000_000):
+    budget = DEFAULT_MODEL_CONFIG.budget_nano_usd if model_budget_nano_usd is None else model_budget_nano_usd
+    config = Config(model_provider, MODELS[model_provider], budget)
+    storage = ReceiverStorage()
+    with storage.session():
+        providers = {"mock": MockProvider, "openai": OpenAIProvider, "kakou": RelayProvider}
+        provider = providers[config.provider]()
+        context, fingerprint = storage.tls_identity()
+        database_path = storage.root / "inbox.sqlite3"
+        with closing(sqlite3.connect(
+            database_path, isolation_level="IMMEDIATE", check_same_thread=False,
+            autocommit=sqlite3.LEGACY_TRANSACTION_CONTROL,
+        )) as database, ReceiverServer(
+            (bind, port), context,
+            Receiver(storage, fingerprint, Inbox(database), model_config=config, provider=provider,
+                     task_store=TaskStore(generation_task_store, project_max_cost_micros=generation_max_cost_micros),
+                     task_max_cost_micros=generation_max_cost_micros)
+        ) as server:
+            server.receiver.dialogue.start()
+            worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1})
+            worker.start()
+            try:
+                yield server
+            finally:
+                server.shutdown()
+                worker.join()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["start"])
@@ -798,34 +833,14 @@ def main() -> int:
         parser.error("--model-budget-nano-usd is required for real models")
     sys.stdout.reconfigure(encoding="utf-8")
     try:
-        budget = DEFAULT_MODEL_CONFIG.budget_nano_usd if args.model_budget_nano_usd is None else args.model_budget_nano_usd
-        config = Config(args.model_provider, MODELS[args.model_provider], budget)
-        storage = ReceiverStorage()
-        with storage.session():
-            providers = {"mock": MockProvider, "openai": OpenAIProvider, "kakou": RelayProvider}
-            provider = providers[config.provider]()
-            context, fingerprint = storage.tls_identity()
-            database_path = storage.root / "inbox.sqlite3"
-            with closing(sqlite3.connect(
-                database_path, isolation_level="IMMEDIATE", check_same_thread=False,
-                autocommit=sqlite3.LEGACY_TRANSACTION_CONTROL,
-            )) as database, ReceiverServer(
-                (args.bind, args.port), context,
-                Receiver(storage, fingerprint, Inbox(database), model_config=config, provider=provider,
-                         task_store=TaskStore(args.generation_task_store,
-                                              project_max_cost_micros=args.generation_max_cost_micros),
-                         task_max_cost_micros=args.generation_max_cost_micros)
-            ) as server:
-                server.receiver.dialogue.start()
-                worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1})
-                worker.start()
-                try:
-                    console(server)
-                except KeyboardInterrupt:
-                    pass
-                finally:
-                    server.shutdown()
-                    worker.join()
+        with running_receiver(args.bind, args.port, model_provider=args.model_provider,
+                              model_budget_nano_usd=args.model_budget_nano_usd,
+                              generation_task_store=args.generation_task_store,
+                              generation_max_cost_micros=args.generation_max_cost_micros) as server:
+            try:
+                console(server)
+            except KeyboardInterrupt:
+                pass
         display({"state": "stopped"})
         return 0
     except ModelError as error:

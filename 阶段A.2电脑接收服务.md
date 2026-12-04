@@ -5,11 +5,16 @@
 在 Windows 的仓库根目录运行。需要 Python 3.12 或更新版本，且其 SSL 模块支持 TLS 1.3。首次启动时使用 PATH 中的 OpenSSL 3 或 Git for Windows 自带的 OpenSSL 生成本机证书。
 
 ```powershell
-Get-NetIPAddress -AddressFamily IPv4
-python scripts/desktop_receiver.py start --bind 192.168.1.23 --port 8443
+.\scripts\start-desktop-lan.ps1
 ```
 
-将示例地址换成电脑选定的局域网接口 IPv4 地址。本机验收也可显式选择 `127.0.0.1`。启动后控制台显示 HTTPS 地址和服务器证书 SHA-256 指纹。服务在当前控制台前台运行。
+脚本列出当前已连接网卡的局域网 IPv4 地址，优先显示物理网卡。输入与手机同在一个局域网的网卡编号后，服务只在选中的地址上监听。默认端口为 `8443`，可以用 `-Port` 指定其他端口，用 `-List` 仅查看候选地址。控制台显示 HTTPS 地址和服务器证书 SHA-256 指纹，服务在当前控制台前台运行。
+
+已知地址时可以直接启动接收服务。将示例地址换成选定的 IPv4 地址，本机回环验收可使用 `127.0.0.1`。
+
+```powershell
+python scripts/desktop_receiver.py start --bind 192.168.1.23 --port 8443
+```
 
 | 控制台命令 | 操作 |
 | --- | --- |

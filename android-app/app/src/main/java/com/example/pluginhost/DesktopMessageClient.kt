@@ -74,6 +74,8 @@ internal fun messageTimestamp(time: Long = System.currentTimeMillis()): String =
 internal const val MESSAGE_RETRY_WINDOW_MS = 24 * 60 * 60 * 1000L
 
 internal class DesktopMessageClient {
+    fun verifyServer(endpoint: DesktopEndpoint) = withPinnedConnection(endpoint) { }
+
     fun pair(endpoint: DesktopEndpoint, device: DesktopDevice, code: String): DesktopCredential {
         val now = System.currentTimeMillis()
         val request = envelope("pair.request", messageTimestamp(now))
@@ -403,6 +405,27 @@ internal class DesktopMessageClient {
         segmentLength: ((Map<String, String>) -> Int)? = null,
     ): WireResponse {
         val body = json.toByteArray(Charsets.UTF_8)
+        return withPinnedConnection(endpoint) { tls ->
+            val headers = buildString {
+                append("POST $path HTTP/1.1\r\nHost: ${endpoint.host}:${endpoint.port}\r\n")
+                append("Content-Type: application/json\r\nContent-Length: ${body.size}\r\nConnection: close\r\n")
+                if (token != null) append("Authorization: Bearer $token\r\n")
+                if (credentialId != null) append("X-Credential-Id: $credentialId\r\n")
+                append("\r\n")
+            }
+            val output = BufferedOutputStream(tls.outputStream)
+            output.write(headers.toByteArray(Charsets.US_ASCII))
+            output.write(body)
+            output.flush()
+            tls.soTimeout = responseTimeout
+            val input = DataInputStream(BufferedInputStream(tls.inputStream))
+            val first = input.readUnsignedByte()
+            tls.soTimeout = 5_000
+            readResponse(input, first, segmentLength)
+        }
+    }
+
+    private fun <T> withPinnedConnection(endpoint: DesktopEndpoint, action: (SSLSocket) -> T): T {
         val pin = PinnedCertificate(endpoint.fingerprint)
         val ssl = SSLContext.getInstance("TLS").apply { init(null, arrayOf(pin), null) }
         var handshakeComplete = false
@@ -416,22 +439,7 @@ internal class DesktopMessageClient {
                     tls.soTimeout = 5_000
                     tls.startHandshake()
                     handshakeComplete = true
-                    val headers = buildString {
-                        append("POST $path HTTP/1.1\r\nHost: ${endpoint.host}:${endpoint.port}\r\n")
-                        append("Content-Type: application/json\r\nContent-Length: ${body.size}\r\nConnection: close\r\n")
-                        if (token != null) append("Authorization: Bearer $token\r\n")
-                        if (credentialId != null) append("X-Credential-Id: $credentialId\r\n")
-                        append("\r\n")
-                    }
-                    val output = BufferedOutputStream(tls.outputStream)
-                    output.write(headers.toByteArray(Charsets.US_ASCII))
-                    output.write(body)
-                    output.flush()
-                    tls.soTimeout = responseTimeout
-                    val input = DataInputStream(BufferedInputStream(tls.inputStream))
-                    val first = input.readUnsignedByte()
-                    tls.soTimeout = 5_000
-                    readResponse(input, first, segmentLength)
+                    action(tls)
                 }
             }
         } catch (_: SocketTimeoutException) {

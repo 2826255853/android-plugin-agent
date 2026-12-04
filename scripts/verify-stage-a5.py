@@ -77,7 +77,7 @@ class Android:
         x1, y1, x2, y2 = map(int, re.findall(r"\d+", node.get("bounds")))
         self.shell("input", "tap", str((x1 + x2) // 2), str((y1 + y2) // 2))
 
-    def fill(self, field: str, text: str, *, replace=False):
+    def fill(self, field: str, text: str, *, replace=False, chunk_size=None):
         self.tap(field)
         if replace:
             wait_for(
@@ -85,8 +85,10 @@ class Android:
                             for node in self.nodes()),
                 "existing value focused for replacement",
             )
-            self.shell("input", "keyevent", "KEYCODE_MOVE_END", *["KEYCODE_DEL"] * len(field))
-        self.shell("input", "text", text.replace(" ", "%s"))
+            self.shell("input", "keycombination", "KEYCODE_CTRL_LEFT", "KEYCODE_A")
+        size = chunk_size or len(text) or 1
+        for offset in range(0, len(text), size):
+            self.shell("input", "text", text[offset:offset + size].replace(" ", "%s"))
         if "mInputShown=true" in self.shell("dumpsys", "input_method"):
             self.shell("input", "keyevent", "KEYCODE_BACK")
 
@@ -168,9 +170,7 @@ class Android:
         wait_for(has_network, "restored emulator network")
 
 
-def pair(phone, receiver, codes, *, address=None, device_id=None):
-    code = receiver.command("pair")["pairingCode"]
-    codes.append(code)
+def pair(phone, receiver, codes, *, address=None, device_id=None, test_lan=False):
     phone.open_connection()
     nodes = phone.expect("电脑配对")
     shown_id = next(node.get("text").split(" ")[-1] for node in nodes
@@ -180,13 +180,23 @@ def pair(phone, receiver, codes, *, address=None, device_id=None):
     if address is not None:
         phone.fill("电脑 HTTPS 地址", address)
         phone.expect(address)
-        phone.tap("证书 SHA-256 指纹")
-        for offset in range(0, len(receiver.pin), 16):
-            phone.shell("input", "text", receiver.pin[offset:offset + 16])
-        if "mInputShown=true" in phone.shell("dumpsys", "input_method"):
-            phone.shell("input", "keyevent", "KEYCODE_BACK")
+        if test_lan:
+            wrong_pin = ("0" if receiver.pin[0] != "0" else "1") + receiver.pin[1:]
+            phone.fill("证书 SHA-256 指纹", wrong_pin, chunk_size=16)
+            phone.tap("测试局域网连接")
+            phone.expect("电脑证书指纹不匹配，请在电脑上重新核对。")
+            phone.fill(wrong_pin, receiver.pin, replace=True, chunk_size=16)
+        else:
+            phone.fill("证书 SHA-256 指纹", receiver.pin, chunk_size=16)
         wait_for(lambda: any(node.get("text") == receiver.pin for node in phone.nodes()),
                  "complete certificate fingerprint in the pairing form")
+        if test_lan:
+            phone.tap("测试局域网连接")
+            phone.expect("已连接到接收服务，电脑证书指纹匹配。", "尚未配对")
+            assert receiver.command("pending") == [] and receiver.command("devices") == []
+            print("PASS LAN connection test checks the certificate before any pairing request", flush=True)
+    code = receiver.command("pair")["pairingCode"]
+    codes.append(code)
     phone.fill("六位配对码", code)
     assert all(code != node.get("text") for node in phone.nodes()), "Pairing code in UI snapshot"
     phone.tap("申请配对")
@@ -245,6 +255,32 @@ def check_received(phone, receiver, state, name, original=None):
 
 def credential_records(state: Path):
     return json.loads(dpapi((state / "devices.dpapi").read_bytes(), encrypt=False))
+
+
+def run_lan(phone: Android, home: Path, bind: str):
+    state = home / "AndroidPluginAgentReceiver"
+    phone.launch(developer_mode=True)
+    with Console(home, bind) as receiver:
+        assert receiver.address[0] == bind
+        port = receiver.address[1]
+        address = f"https://{bind}:{port}"
+        assert f"tcp:{port}" not in phone.adb("reverse", "--list").decode().split()
+        codes = []
+        pair(phone, receiver, codes, address=address, test_lan=True)
+        phone.check_connection(address)
+        phone.open_project("新建项目")
+        phone.fill("项目名称", "A5 acceptance project")
+        phone.tap("创建")
+        phone.send("normal")
+        original = check_received(phone, receiver, state, "normal")
+        receiver.stop(*(json.dumps(code) for code in codes), BODY["normal"])
+        print("PASS Android paired and matched the persisted receipt on the selected LAN address", flush=True)
+    with Console(home, bind, port) as receiver:
+        phone.launch(reopen=True, connected=address)
+        assert check_received(phone, receiver, state, "normal") == original
+        assert len(receiver.command("inbox")) == 1
+        receiver.stop(BODY["normal"])
+    print("PASS LAN pairing and receipt restored after restarting both endpoints")
 
 
 def run(phone: Android, home: Path):
@@ -333,6 +369,9 @@ def run(phone: Android, home: Path):
             assert len(before) == 1
             print("PASS rejected wrong server identity and persisted verified new IPv4/port")
 
+            # Opening the project refreshes candidates. Let that request finish before revoking the device.
+            wait_for(lambda: any(phone.has_label(node, "刷新规格会话") and node.get("enabled") == "true"
+                                 for node in phone.nodes()), "project to finish loading before revocation")
             assert receiver.command(f"revoke {device}")["status"] == "revoked"
             phone.send("revoked")
             revoked = check_pending(phone, "revoked", "发送失败，可重试", REVOKED)
@@ -380,9 +419,12 @@ def run(phone: Android, home: Path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--serial", default=os.environ.get("ANDROID_SERIAL", "emulator-5554"))
+    parser.add_argument("--lan", metavar="IPV4", help="test a selected Windows LAN address directly from Android")
     args = parser.parse_args()
     if not re.fullmatch(r"emulator-\d+", args.serial):
         parser.error("Specify an emulator serial")
+    if args.lan in {"127.0.0.1", "10.0.2.2"}:
+        parser.error("Choose the Windows LAN IPv4 address for --lan")
     sdk = Path(os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT") or
                Path(os.environ["LOCALAPPDATA"]) / "Android" / "Sdk")
     phone = Android(sdk / "platform-tools" / "adb.exe", args.serial)
@@ -395,7 +437,10 @@ def main():
     phone.adb("install", str(apk))
     try:
         with tempfile.TemporaryDirectory(prefix="stage-a5-") as directory:
-            run(phone, Path(directory))
+            if args.lan:
+                run_lan(phone, Path(directory), args.lan)
+            else:
+                run(phone, Path(directory))
     finally:
         phone.adb("uninstall", APP)
     print("A.5 ANDROID TO WINDOWS ACCEPTANCE PASSED")

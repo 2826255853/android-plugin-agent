@@ -58,6 +58,8 @@ internal class DesktopConversationSession private constructor(context: Context) 
         private set
     var connection by mutableStateOf<String?>(null)
         private set
+    var testedEndpoint by mutableStateOf<DesktopEndpoint?>(null)
+        private set
     var notice by mutableStateOf<String?>(null)
         private set
 
@@ -80,7 +82,18 @@ internal class DesktopConversationSession private constructor(context: Context) 
         }
     }
 
+    fun testConnection(address: String, fingerprint: String) = work {
+        testedEndpoint = null
+        val endpoint = DesktopEndpoint.parse(address, fingerprint)
+        io {
+            requireNetwork(endpoint)
+            client.verifyServer(endpoint)
+        }
+        testedEndpoint = endpoint
+    }
+
     fun pair(address: String, fingerprint: String, code: String) = work {
+        testedEndpoint = null
         val identity = device ?: return@work
         val endpoint = DesktopEndpoint.parse(address, fingerprint)
         if (!code.matches(Regex("[0-9]{6}"))) throw DesktopFailure("DESKTOP_CODE")
@@ -88,6 +101,7 @@ internal class DesktopConversationSession private constructor(context: Context) 
         try {
             val newLink = DesktopLink(endpoint)
             io {
+                requireNetwork(endpoint)
                 val credential = client.pair(endpoint, identity, code)
                 val pairing = DesktopPairing(newLink, credential)
                 pairingStore.save(pairing)
@@ -623,7 +637,7 @@ internal fun desktopFailureText(code: String, developerMode: Boolean): String {
             "AUTH_REQUIRED" -> return "电脑拒绝了本次连接，请重新配对。"
             "TLS_UNAVAILABLE" -> return "当前系统版本无法与电脑建立安全连接。"
             "DESKTOP_TLS" -> return "无法安全连接电脑，请核对电脑端显示的连接信息。"
-            "DESKTOP_UNREACHABLE" -> return "无法连接电脑，请检查网络和电脑端是否已启动。"
+            "DESKTOP_UNREACHABLE" -> return "无法连接电脑，请检查手机和电脑是否在同一局域网，以及电脑端接收服务是否已启动。"
             "MESSAGE_ID_CONFLICT", "MESSAGE_SEQUENCE_CONFLICT" -> return "此消息与电脑保存的记录冲突，请重新发送。"
             "SESSION_NOT_FOUND" -> return "电脑暂时没有这段对话的更新，请稍后刷新。"
             "STALE_EVENT", "SPEC_MISMATCH", "INVALID_STATE" -> return "内容已更新，请刷新对话后重新查看。"
