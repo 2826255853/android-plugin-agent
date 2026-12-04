@@ -46,6 +46,7 @@ class StageC2Tests(unittest.TestCase):
                 task = tasks_db.execute("SELECT spec_json FROM tasks WHERE id = ?", (binding[4],)).fetchone()
             saved = json.loads(task[0])
             task_view = self.tasks.inspect(binding[4])
+            self.assertEqual([binding[4]], self.tasks.ready_tasks())
             self.assertEqual(event["eventId"], binding[0])
             self.assertEqual(self.b6.key[1], binding[1])
             self.assertEqual(self.b6.review["specVersion"], binding[2])

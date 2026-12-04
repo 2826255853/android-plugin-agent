@@ -30,8 +30,9 @@ from message_protocol import (
     UUID, ProtocolError, parse_json, validate_envelope,
 )
 from dialogue_coordinator import DEFAULT_MODEL_CONFIG, DialogueCoordinator
+from automatic_generation import AutomaticGeneration
 from dialogue_protocol import strict_object, validate as validate_dialogue
-from model_boundary import MODELS, Config, ModelError, MockProvider
+from model_boundary import MAX_PROJECT_BUDGET, MODELS, Config, ModelError, MockProvider
 from openai_model import OpenAIProvider
 from plugin_delivery import (DeliveryError, inspect_candidate, list_candidates, publish_candidate,
                              read_candidate, revoke_candidate)
@@ -806,6 +807,11 @@ def running_receiver(bind: str, port: int, *, model_provider: str = DEFAULT_MODE
                      task_max_cost_micros=generation_max_cost_micros)
         ) as server:
             server.receiver.dialogue.start()
+            automatic_generation = AutomaticGeneration(
+                server.receiver.task_store,
+                Config(config.provider, config.model, MAX_PROJECT_BUDGET),
+            )
+            automatic_generation.start()
             worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1})
             worker.start()
             try:
@@ -813,6 +819,8 @@ def running_receiver(bind: str, port: int, *, model_provider: str = DEFAULT_MODE
             finally:
                 server.shutdown()
                 worker.join()
+                automatic_generation.stop()
+                server.receiver.dialogue.stop()
 
 
 def main() -> int:

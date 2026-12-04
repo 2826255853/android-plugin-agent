@@ -285,6 +285,7 @@ class DesktopConsole:
         self.button(row, "模型用量", self.model_ledger, receiver=True)
         self.history_note = tk.StringVar(value="选择项目或输入项目 ID")
         ttk.Label(page, textvariable=self.history_note, style="Muted.TLabel").pack(anchor="w", pady=(0, 6))
+        self.label(page, "服务运行时会自动生成、构建、测试并修复已确认任务；此处可查看结果。")
         self.build_tree = self.table(page, (("规格版本", 95), ("任务 ID", 290), ("构建 ID", 82), ("结果", 220)), 4)
         self.build_tree.bind("<<TreeviewSelect>>", lambda _: self.show_build())
         row = self.bar(page)

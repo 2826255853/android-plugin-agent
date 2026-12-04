@@ -2,6 +2,12 @@
 
 ## 2026-12-04
 
+- **变更：** 新增电脑接收服务内的自动生成执行器，轮询任务账本中的 `ready` 任务并调用现有 C.5/C.6 管线，完成模型生成、C.4 隔离构建/测试、交互预览及有限修复。执行器沿用接收服务的模型提供方和任务费用边界，缺少 C.4 QEMU/镜像时等待环境就绪。服务关闭时收敛执行线程。控制台、C.2/C.5/C.6 阶段说明同步自动领取行为，C.2 回归增加 ready 任务查询断言。
+- **原因/影响：** 手机确认规格并收到电脑保存回执后，接收服务自动开始生成验证，免去人工启动构建。任务状态、报告和产物继续写入现有任务账本，服务重启会接续仍为 `ready` 的任务；意外中断任务遵循 C.6 恢复流程，模型不确定调用不会自动重发。
+- **验证：** `python -m py_compile scripts/automatic_generation.py scripts/desktop_receiver.py scripts/task_runtime.py scripts/desktop_console.py scripts/verify-stage-c2.py`、`python scripts/verify-stage-c2.py`（4 项）、`python scripts/verify-stage-c5.py`（3 项通过，C.4 VM 集成 1 项跳过）、`python scripts/verify-stage-c6.py`（10 项）、`python scripts/verify-stage-c7.py`（4 项通过，2 项可选集成跳过）、`android-app/.\\gradlew.bat :app:assembleDebug` 和 `git diff --check` 通过。未运行模拟器、真实模型或 C.4 QEMU/Chromium 集成验证。
+
+## 2026-12-04
+
 - **变更：** 扩展阶段 C 生成器，在保留 Quick Notes 和手动联系人簿模板的基础上，支持从确认规格生成协议范围内的通用单集合插件。首次生成通过 `plugin-development-v1` 请求模型，按规格引用、路径、基线摘要和已声明能力校验后原子应用补丁；通用字段、数据模型和页面骨架按规格生成。模型输出上限提高至 2048 tokens，候选包登记接受协议生成器版本。图形控制台将当前所选提供方传给隔离构建命令。更新 C.3/C.5 说明、控制台操作说明和项目介绍，并增加新规格模型生成回归。
 - **原因/影响：** 允许已确认的新数据工具由模型定制页面与交互，不再限于两个固定示例，同时继续使用宿主现有离线静态 Web、数据读写权限、隔离构建和包校验边界。通用首版限制为一个集合、最多 16 个字段，不接受未实现权限、网络流程或不支持项目。真实模型调用沿用任务预算预留和结算，默认提供方仍为模拟模型。
 - **验证：** `verify-stage-c3.py`（6 项）、`verify-stage-c5.py`（3 项通过，C.4 VM 集成跳过）、`verify-stage-c6.py`（10 项）、`verify-stage-c7.py`（4 项通过，2 项可选集成跳过）、`verify-stage23.py`（30 项）、`verify-stage25.py`、`verify-stage-d2.py`（8 项）、相关 Python 编译、`git diff --check` 和 `android-app/.\gradlew.bat :app:assembleDebug` 均通过。未进行真实模型调用、C.4 VM 集成或真机验证。

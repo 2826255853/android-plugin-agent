@@ -446,6 +446,12 @@ class TaskStore:
                         errorCode=report.get("code"))
             return self._result(task)
 
+    def ready_tasks(self) -> list[str]:
+        """Return pending task IDs in creation order for the desktop executor."""
+        with self._transaction() as db:
+            return [row[0] for row in db.execute(
+                "SELECT id FROM tasks WHERE status = 'ready' ORDER BY created_at, id")]
+
     def export_build(self, task_id: str) -> Path:
         """Materialize the retained built snapshot at a fixed trusted path."""
         with self._transaction() as db:
