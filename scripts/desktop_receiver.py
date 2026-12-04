@@ -15,6 +15,7 @@ import sqlite3
 import ssl
 import sys
 import threading
+import hashlib
 from collections import deque
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
@@ -47,6 +48,7 @@ PAIRING_DURATION = timedelta(minutes=10)
 DEVICE_LIFETIME = timedelta(days=90)
 PAIRING_RATE_WINDOW = 60
 PAIRING_ATTEMPTS = 10
+PASSWORD_ITERATIONS = 310_000
 MAX_PENDING = 8
 MAX_CONNECTIONS = 16
 IO_TIMEOUT = 5
@@ -67,6 +69,7 @@ HTTP_ERRORS = {
     "PAIRING_EXPIRED": 410, "MESSAGE_NOT_FOUND": 404, "MESSAGE_ID_CONFLICT": 409,
     "MESSAGE_SEQUENCE_CONFLICT": 409, "PAYLOAD_TOO_LARGE": 413,
     "PAIRING_RATE_LIMITED": 429, "RATE_LIMITED": 429, "INTERNAL_ERROR": 503,
+    "ACCOUNT_EXISTS": 409, "ACCOUNT_NOT_FOUND": 401, "ACCOUNT_INVALID": 401,
     "UNSUPPORTED_SCHEMA_VERSION": 400, "SESSION_NOT_FOUND": 404, "CURSOR_EXPIRED": 409,
     "INVALID_CURSOR": 409, "EVENT_ID_CONFLICT": 409, "EVENT_SEQUENCE_CONFLICT": 409,
     "STALE_EVENT": 409, "EXPIRED_EVENT": 409, "SPEC_MISMATCH": 409, "INVALID_STATE": 409,
@@ -139,6 +142,7 @@ class Receiver:
         self.storage = storage
         self.fingerprint = fingerprint
         self.message_store = inbox
+        self.database = inbox.database
         self.task_store = task_store
         self.dialogue = DialogueCoordinator(inbox, provider, config=model_config, spec_store=spec_store,
                                             task_store=task_store,
@@ -149,6 +153,53 @@ class Receiver:
         self.attempts: deque[float] = deque()
         self.pending: dict[str, PendingPair] = {}
         self.stopped = False
+        with self.database:
+            self.database.execute("""CREATE TABLE IF NOT EXISTS local_account (
+                id INTEGER PRIMARY KEY CHECK (id = 1), username TEXT NOT NULL UNIQUE,
+                salt BLOB NOT NULL, password_hash BLOB NOT NULL, iterations INTEGER NOT NULL,
+                created_at TEXT NOT NULL
+            )""")
+
+    def authenticate_account(self, request: dict) -> dict:
+        username = request["username"].lower()
+        password = request["password"]
+        action = request["accountAction"]
+        with self.lock, self.message_store.database_lock:
+            row = self.database.execute("SELECT username, salt, password_hash, iterations FROM local_account WHERE id = 1").fetchone()
+            if action == "register":
+                if row is not None:
+                    raise ProtocolError("ACCOUNT_EXISTS")
+                salt = secrets.token_bytes(16)
+                digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, PASSWORD_ITERATIONS)
+                try:
+                    with self.database:
+                        self.database.execute(
+                            "INSERT INTO local_account (id, username, salt, password_hash, iterations, created_at) VALUES (1, ?, ?, ?, ?, ?)",
+                            (username, salt, digest, PASSWORD_ITERATIONS, timestamp(now())),
+                        )
+                except sqlite3.IntegrityError as error:
+                    raise ProtocolError("ACCOUNT_EXISTS") from error
+            else:
+                if row is None:
+                    raise ProtocolError("ACCOUNT_NOT_FOUND")
+                digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), row["salt"], row["iterations"])
+                if row["username"] != username or not secrets.compare_digest(row["password_hash"], digest):
+                    raise ProtocolError("ACCOUNT_INVALID")
+            credential_id = str(uuid4())
+            credential = secrets.token_urlsafe(32)
+            expiry = timestamp(now() + DEVICE_LIFETIME)
+            updated = self.revoked_devices(request["deviceId"])
+            updated[credential_id] = {
+                "deviceId": request["deviceId"], "deviceName": request["deviceName"],
+                "clientKeyFingerprint": request["clientKeyFingerprint"],
+                "credentialDigest": token_digest(credential), "credentialExpiresAt": expiry,
+                "accountUsername": username,
+            }
+            self.storage.save_devices(updated)
+            self.devices = updated
+            return response("pair.confirm", request["requestId"], approved=True, deviceId=request["deviceId"],
+                            credential=credential, credentialId=credential_id, credentialExpiresAt=expiry,
+                            serverCertificateFingerprint=self.fingerprint)
 
     def open_pairing(self) -> dict:
         with self.lock:
@@ -584,7 +635,10 @@ class ReceiverHandler(BaseHTTPRequestHandler):
             if operation == "pair.request":
                 if authorization:
                     raise ProtocolError("INVALID_REQUEST")
-                payload = receiver.wait_for_pairing(request, self.request)
+                if "accountAction" in request:
+                    payload = receiver.authenticate_account(request)
+                else:
+                    payload = receiver.wait_for_pairing(request, self.request)
                 status = 200
             else:
                 status, payload = receiver.message(request, self.bearer_token())

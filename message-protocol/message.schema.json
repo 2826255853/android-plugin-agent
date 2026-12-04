@@ -66,7 +66,11 @@
     "pairRequest": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["schemaVersion", "requestId", "createdAt", "operation", "deviceId", "deviceName", "clientKeyFingerprint", "pairingCode", "expiresAt"],
+      "required": ["schemaVersion", "requestId", "createdAt", "operation", "deviceId", "deviceName", "clientKeyFingerprint", "expiresAt"],
+      "anyOf": [
+        { "required": ["pairingCode"] },
+        { "required": ["accountAction", "username", "password"] }
+      ],
       "properties": {
         "schemaVersion": { "$ref": "#/$defs/schemaVersion" },
         "requestId": { "$ref": "#/$defs/uuid" },
@@ -76,6 +80,9 @@
         "deviceName": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[^\\u0000-\\u001F\\u007F]+$" },
         "clientKeyFingerprint": { "$ref": "#/$defs/sha256" },
         "pairingCode": { "type": "string", "pattern": "^[0-9]{6}$" },
+        "accountAction": { "enum": ["register", "login"] },
+        "username": { "type": "string", "pattern": "^[A-Za-z0-9_]{3,32}$" },
+        "password": { "type": "string", "minLength": 8, "maxLength": 128 },
         "expiresAt": { "$ref": "#/$defs/timestamp" }
       }
     },

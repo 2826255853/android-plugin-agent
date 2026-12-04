@@ -162,7 +162,19 @@ def _sha(value: Any, field: str) -> str:
 
 
 def _validate_pair_request(value: dict[str, Any]) -> None:
-    _keys(value, {"schemaVersion", "requestId", "createdAt", "operation", "deviceId", "deviceName", "clientKeyFingerprint", "pairingCode", "expiresAt"})
+    base = {"schemaVersion", "requestId", "createdAt", "operation", "deviceId", "deviceName", "clientKeyFingerprint", "expiresAt"}
+    if "accountAction" in value or "username" in value or "password" in value:
+        _keys(value, base | {"accountAction", "username", "password"})
+        if value["accountAction"] not in ("register", "login"):
+            raise ProtocolError("INVALID_REQUEST", "account-action")
+        if not re.fullmatch(r"[A-Za-z0-9_]{3,32}", _string(value["username"], "username")):
+            raise ProtocolError("INVALID_REQUEST", "username-format")
+        if not 8 <= len(_string(value["password"], "password")) <= 128:
+            raise ProtocolError("INVALID_REQUEST", "password-length")
+    else:
+        _keys(value, base | {"pairingCode"})
+        if not PAIRING_CODE.fullmatch(_string(value["pairingCode"], "pairingCode")):
+            raise ProtocolError("INVALID_REQUEST", "pairing-code-format")
     _, created_at, _ = _common(value, response=False)
     if value["operation"] != "pair.request":
         raise ProtocolError("INVALID_REQUEST", "operation")
@@ -171,8 +183,6 @@ def _validate_pair_request(value: dict[str, Any]) -> None:
     if any(ord(char) < 0x20 or ord(char) == 0x7F for char in name):
         raise ProtocolError("INVALID_REQUEST", "device-name-control")
     _sha(value["clientKeyFingerprint"], "clientKeyFingerprint")
-    if not PAIRING_CODE.fullmatch(_string(value["pairingCode"], "pairingCode")):
-        raise ProtocolError("INVALID_REQUEST", "pairing-code-format")
     expires_at = _timestamp(value["expiresAt"], "expiresAt")
     if expires_at <= created_at:
         raise ProtocolError("INVALID_REQUEST", "pairing-expiry")
@@ -305,6 +315,7 @@ def _validate_status_response(value: dict[str, Any]) -> None:
 ERROR_CODES = {
     "INVALID_REQUEST", "UNSUPPORTED_SCHEMA_VERSION", "AUTH_REQUIRED", "PAIRING_REQUIRED", "PAIRING_EXPIRED",
     "PAIRING_REJECTED", "SERVER_IDENTITY_MISMATCH", "PAIRING_RATE_LIMITED", "DEVICE_REVOKED",
+    "ACCOUNT_EXISTS", "ACCOUNT_NOT_FOUND", "ACCOUNT_INVALID",
     "MESSAGE_ID_CONFLICT", "MESSAGE_SEQUENCE_CONFLICT", "MESSAGE_NOT_FOUND", "PAYLOAD_TOO_LARGE",
     "RATE_LIMITED", "RETRY_WINDOW_EXPIRED", "INTERNAL_ERROR",
 }

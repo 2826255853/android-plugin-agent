@@ -2,6 +2,12 @@
 
 ## 2026-12-04
 
+- **变更：** Android 电脑连接页改为本地账号注册/登录；接收服务在 `inbox.sqlite3` 保存账号随机盐及 PBKDF2-HMAC-SHA256 密码校验值，并在认证成功后签发设备凭据。更新消息协议解析器、Schema、账号认证回归夹具、A.4/电脑控制台/项目说明及本变更记录。
+- **原因/影响：** 手机用户不再需要手输一次性配对码并等待电脑逐次批准。密码仅经核验证书的 TLS 传输，数据库不保存明文密码。首个账号注册后，该接收服务只允许此账号登录，桌面旧审批协议保留以兼容既有回归场景。
+- **验证：** `python -m py_compile scripts/desktop_receiver.py scripts/message_protocol.py scripts/verify-account-auth.py scripts/verify-message-protocol.py`、`python scripts/verify-message-protocol.py`（11 个合法、6 个非法、4 个边界用例）、`python scripts/verify-account-auth.py`、JSON Schema JSON 语法检查、Android 目录下 `:app:assembleDebug`、`:app:assembleDebugAndroidTest` 和 `git diff --check` 通过。`python scripts/verify-stage-a2.py` 连续两次在 I/O 截止时间场景后读取控制台状态时收到空输出并失败，尚未定位；完整 A.2 回归未通过。当前环境没有 `adb`，未运行模拟器或真机验证。
+
+## 2026-12-04
+
 - **变更：** `scripts/start-desktop-lan.ps1` 增加连接方式菜单，支持 Android 模拟器本机连接和 Android 设备局域网连接；同步电脑联调说明及项目介绍。
 - **原因/影响：** 模拟器模式自动绑定电脑回环地址并提示 `10.0.2.2` 端点，免去手工传入地址参数；局域网模式保留网卡发现和选择。配对码、证书指纹核对及电脑审批流程不变。
 - **验证：** PowerShell AST 语法检查通过；以模拟输入分别验证模拟器本地模式、局域网网卡选择模式及 `-List` 地址列出模式，均传递预期监听地址和默认端口；`git diff --check` 通过。未运行 Android 构建或设备验收，本次仅修改电脑端 PowerShell 启动脚本及说明文档。

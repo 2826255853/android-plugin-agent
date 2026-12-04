@@ -88,6 +88,7 @@ class Stage15Instrumentation : Instrumentation() {
     private fun verifyMessageProtocolFixtures() {
         val valid = listOf(
             "valid-pair-request.json",
+            "valid-account-request.json",
             "valid-pair-confirm.json",
             "valid-pair-rejected.json",
             "valid-pair-revoke.json",

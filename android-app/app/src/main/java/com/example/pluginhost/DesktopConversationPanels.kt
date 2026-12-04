@@ -25,6 +25,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -425,7 +426,9 @@ internal fun DesktopPairingForm(session: DesktopConversationSession, modifier: M
     val endpoint = session.link?.endpoint
     var address by remember(endpoint) { mutableStateOf(endpoint?.address.orEmpty()) }
     var fingerprint by remember(endpoint) { mutableStateOf(endpoint?.fingerprint.orEmpty()) }
-    val codeInput = remember(context) { pairingCodeInput(context) }
+    val usernameInput = remember(context) { accountInput(context, "用户名", false) }
+    val passwordInput = remember(context) { accountInput(context, "密码", true) }
+    var register by remember { mutableStateOf(false) }
     val focus = LocalFocusManager.current
     val colors = MaterialTheme.colorScheme
     DisposableEffect(context) {
@@ -433,7 +436,8 @@ internal fun DesktopPairingForm(session: DesktopConversationSession, modifier: M
         val alreadySecure = window != null && window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE != 0
         if (!alreadySecure) window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         onDispose {
-            codeInput.text.clear()
+            usernameInput.text.clear()
+            passwordInput.text.clear()
             if (!alreadySecure) window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
         }
     }
@@ -481,8 +485,21 @@ internal fun DesktopPairingForm(session: DesktopConversationSession, modifier: M
         if (tested != null && tested.address == address.trim() && tested.fingerprint.equals(fingerprint.trim(), ignoreCase = true)) {
             Text("已连接到接收服务，电脑证书指纹匹配。", color = colors.primary)
         }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FilterChip(selected = !register, onClick = { register = false }, label = { Text("登录") })
+            FilterChip(selected = register, onClick = { register = true }, label = { Text("注册首个账号") })
+        }
         AndroidView(
-            factory = { codeInput },
+            factory = { usernameInput },
+            modifier = Modifier.fillMaxWidth(),
+            update = {
+                it.isEnabled = !session.busy
+                it.setTextColor(colors.onSurface.toArgb())
+                it.setHintTextColor(colors.onSurfaceVariant.toArgb())
+            },
+        )
+        AndroidView(
+            factory = { passwordInput },
             modifier = Modifier.fillMaxWidth(),
             update = {
                 it.isEnabled = !session.busy
@@ -491,25 +508,27 @@ internal fun DesktopPairingForm(session: DesktopConversationSession, modifier: M
             },
         )
         Button(enabled = !session.busy && session.device != null, onClick = {
-            val code = codeInput.text.toString()
-            codeInput.text.clear()
-            codeInput.clearFocus()
+            val username = usernameInput.text.toString()
+            val password = passwordInput.text.toString()
+            usernameInput.text.clear()
+            passwordInput.text.clear()
+            usernameInput.clearFocus()
+            passwordInput.clearFocus()
             focus.clearFocus()
-            session.pair(address, fingerprint, code)
-        }) { Text("申请配对") }
-        if (session.pairing) Text(if (developerMode) "正在连接，提交后请在电脑上核对设备 ID 并批准。"
-            else "请在电脑上核对手机编号后同意配对。")
+            session.pair(address, fingerprint, username, password, register)
+        }) { Text(if (register) "注册并连接" else "登录并连接") }
+        if (session.pairing) Text("正在验证账号并连接电脑。")
         session.notice?.let { Text(desktopFailureText(it, developerMode), color = MaterialTheme.colorScheme.error) }
     }
 }
 
-private fun pairingCodeInput(context: Context) = EditText(context).apply {
-    // Keep the secret in a native password field, outside snapshot and saved instance state.
-    hint = "六位配对码"
-    inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
-    filters = arrayOf(InputFilter.LengthFilter(6))
+private fun accountInput(context: Context, label: String, password: Boolean) = EditText(context).apply {
+    hint = label
+    inputType = if (password) InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        else InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+    filters = arrayOf(InputFilter.LengthFilter(if (password) 128 else 32))
     setSingleLine()
-    transformationMethod = PasswordTransformationMethod.getInstance()
+    if (password) transformationMethod = PasswordTransformationMethod.getInstance()
     isSaveEnabled = false
     isSaveFromParentEnabled = false
     isLongClickable = false

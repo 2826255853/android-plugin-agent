@@ -76,15 +76,17 @@ internal const val MESSAGE_RETRY_WINDOW_MS = 24 * 60 * 60 * 1000L
 internal class DesktopMessageClient {
     fun verifyServer(endpoint: DesktopEndpoint) = withPinnedConnection(endpoint) { }
 
-    fun pair(endpoint: DesktopEndpoint, device: DesktopDevice, code: String): DesktopCredential {
+    fun pair(endpoint: DesktopEndpoint, device: DesktopDevice, username: String, password: String, register: Boolean): DesktopCredential {
         val now = System.currentTimeMillis()
         val request = envelope("pair.request", messageTimestamp(now))
             .put("deviceId", device.id)
             .put("deviceName", "Android Plugin Host")
             .put("clientKeyFingerprint", device.fingerprint)
-            .put("pairingCode", code)
+            .put("username", username)
+            .put("password", password)
+            .put("accountAction", if (register) "register" else "login")
             .put("expiresAt", messageTimestamp(now + 10 * 60 * 1000))
-        val (status, response) = post(endpoint, "/v1/pair", request, responseTimeout = 610_000)
+        val (status, response) = post(endpoint, "/v1/pair", request)
         val value = response.json
         if (status != 200 || response.operation != "pair.confirm" || value.getString("deviceId") != device.id) {
             throw DesktopFailure("DESKTOP_RESPONSE", retryable = true)

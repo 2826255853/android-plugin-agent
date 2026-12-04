@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "requestId": "11111111-1111-4111-8111-111111111112",
+  "createdAt": "2026-11-19T12:00:00Z",
+  "operation": "pair.request",
+  "deviceId": "android-emulator-37",
+  "deviceName": "Android test",
+  "clientKeyFingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "accountAction": "login",
+  "username": "test_user",
+  "password": "fictional-test-password",
+  "expiresAt": "2026-11-19T12:10:00Z"
+}

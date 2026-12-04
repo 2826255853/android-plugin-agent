@@ -92,17 +92,18 @@ internal class DesktopConversationSession private constructor(context: Context) 
         testedEndpoint = endpoint
     }
 
-    fun pair(address: String, fingerprint: String, code: String) = work {
+    fun pair(address: String, fingerprint: String, username: String, password: String, register: Boolean) = work {
         testedEndpoint = null
         val identity = device ?: return@work
         val endpoint = DesktopEndpoint.parse(address, fingerprint)
-        if (!code.matches(Regex("[0-9]{6}"))) throw DesktopFailure("DESKTOP_CODE")
+        if (!username.matches(Regex("[A-Za-z0-9_]{3,32}"))) throw DesktopFailure("ACCOUNT_USERNAME")
+        if (password.length !in 8..128) throw DesktopFailure("ACCOUNT_PASSWORD")
         pairing = true
         try {
             val newLink = DesktopLink(endpoint)
             io {
                 requireNetwork(endpoint)
-                val credential = client.pair(endpoint, identity, code)
+                val credential = client.pair(endpoint, identity, username, password, register)
                 val pairing = DesktopPairing(newLink, credential)
                 pairingStore.save(pairing)
                 candidateStore.reconcilePairing(pairing)
@@ -633,6 +634,9 @@ internal fun desktopFailureText(code: String, developerMode: Boolean): String {
         when (code) {
             "DESKTOP_ADDRESS" -> return "请输入电脑上显示的完整连接地址。"
             "DESKTOP_FINGERPRINT" -> return "请输入电脑上显示的完整证书指纹。"
+            "ACCOUNT_EXISTS" -> return "此电脑已有账号，请切换到登录。"
+            "ACCOUNT_NOT_FOUND" -> return "电脑上还没有账号，请注册首个账号。"
+            "ACCOUNT_INVALID" -> return "用户名或密码不正确。"
             "PAIRING_EXPIRED" -> return "配对已过期，请重新配对。"
             "AUTH_REQUIRED" -> return "电脑拒绝了本次连接，请重新配对。"
             "TLS_UNAVAILABLE" -> return "当前系统版本无法与电脑建立安全连接。"
@@ -656,7 +660,11 @@ private fun detailedDesktopFailureText(code: String) = when (code) {
     "CONVERSATION_STORAGE" -> "无法读取或保存会话或配对数据，请重试。"
     "DESKTOP_ADDRESS" -> "请输入 HTTPS 地址、局域网 IPv4 和端口。"
     "DESKTOP_FINGERPRINT" -> "请输入电脑显示的 64 位证书指纹。"
-    "DESKTOP_CODE" -> "请输入六位配对码。"
+    "ACCOUNT_USERNAME" -> "用户名需为 3 至 32 位英文字母、数字或下划线。"
+    "ACCOUNT_PASSWORD" -> "密码长度需为 8 至 128 个字符。"
+    "ACCOUNT_EXISTS" -> "此电脑已有账号，请切换到登录。"
+    "ACCOUNT_NOT_FOUND" -> "电脑上还没有账号，请注册首个账号。"
+    "ACCOUNT_INVALID" -> "用户名或密码不正确。"
     "PAIRING_REJECTED" -> "电脑拒绝了配对申请。"
     "PAIRING_EXPIRED" -> "配对申请或凭据已过期。"
     "PAIRING_RATE_LIMITED" -> "配对请求过多，请一分钟后重试。"

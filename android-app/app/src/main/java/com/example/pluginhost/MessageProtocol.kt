@@ -21,6 +21,7 @@ object MessageProtocol {
     private val errorCodes = setOf(
         "INVALID_REQUEST", "UNSUPPORTED_SCHEMA_VERSION", "AUTH_REQUIRED", "PAIRING_REQUIRED",
         "PAIRING_EXPIRED", "PAIRING_REJECTED", "SERVER_IDENTITY_MISMATCH", "PAIRING_RATE_LIMITED",
+        "ACCOUNT_EXISTS", "ACCOUNT_NOT_FOUND", "ACCOUNT_INVALID",
         "DEVICE_REVOKED", "MESSAGE_ID_CONFLICT", "MESSAGE_SEQUENCE_CONFLICT", "MESSAGE_NOT_FOUND",
         "PAYLOAD_TOO_LARGE", "RATE_LIMITED", "RETRY_WINDOW_EXPIRED", "INTERNAL_ERROR",
     )
@@ -67,14 +68,22 @@ object MessageProtocol {
     }
 
     private fun pairRequest(value: JSONObject) {
-        keys(value, setOf("schemaVersion", "requestId", "createdAt", "operation", "deviceId", "deviceName", "clientKeyFingerprint", "pairingCode", "expiresAt"))
+        val base = setOf("schemaVersion", "requestId", "createdAt", "operation", "deviceId", "deviceName", "clientKeyFingerprint", "expiresAt")
+        if (value.has("accountAction") || value.has("username") || value.has("password")) {
+            keys(value, base + setOf("accountAction", "username", "password"))
+            if (string(value, "accountAction") !in setOf("register", "login")) fail("INVALID_REQUEST", "account-action")
+            if (!Regex("[A-Za-z0-9_]{3,32}").matches(string(value, "username"))) fail("INVALID_REQUEST", "username-format")
+            if (string(value, "password").length !in 8..128) fail("INVALID_REQUEST", "password-length")
+        } else {
+            keys(value, base + "pairingCode")
+            if (!pairingCode.matches(string(value, "pairingCode"))) fail("INVALID_REQUEST", "pairing-code-format")
+        }
         request(value)
         if (string(value, "operation") != "pair.request") fail("INVALID_REQUEST", "operation")
         device(value, "deviceId")
         val name = string(value, "deviceName", 64)
         if (name.any { it.code < 0x20 || it.code == 0x7f }) fail("INVALID_REQUEST", "device-name-control")
         hash(value, "clientKeyFingerprint")
-        if (!pairingCode.matches(string(value, "pairingCode"))) fail("INVALID_REQUEST", "pairing-code-format")
         timestamp(value, "expiresAt")
     }
 

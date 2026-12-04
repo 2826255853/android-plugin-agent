@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "message-protocol" / "fixtures"
 VALID = [
     "valid-pair-request.json",
+    "valid-account-request.json",
     "valid-pair-confirm.json",
     "valid-pair-rejected.json",
     "valid-pair-revoke.json",
