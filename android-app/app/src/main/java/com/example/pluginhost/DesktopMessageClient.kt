@@ -31,6 +31,17 @@ internal data class DesktopEndpoint(val host: String, val port: Int, val fingerp
     val address get() = "https://$host:$port"
 
     companion object {
+        fun fromConnectionQr(contents: String): DesktopEndpoint? {
+            if (contents.length > 128) return null
+            val fields = contents.split('|')
+            if (fields.size != 3 || fields[0] != "plugin-workshop-desktop:v1") return null
+            return try {
+                parse(fields[1], fields[2])
+            } catch (_: DesktopFailure) {
+                null
+            }
+        }
+
         fun parse(address: String, fingerprint: String): DesktopEndpoint {
             val match = Regex("https://((?:[0-9]{1,3}\\.){3}[0-9]{1,3}):([0-9]{1,5})")
                 .matchEntire(address.trim()) ?: throw DesktopFailure("DESKTOP_ADDRESS")

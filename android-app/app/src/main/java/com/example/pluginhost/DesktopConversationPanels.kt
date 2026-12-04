@@ -1,6 +1,8 @@
 package com.example.pluginhost
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.os.Build
 import android.text.InputFilter
 import android.text.InputType
@@ -10,6 +12,8 @@ import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.widget.EditText
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -47,6 +51,8 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
 import org.json.JSONObject
 
 @Composable
@@ -424,13 +430,32 @@ internal fun DesktopPairingForm(session: DesktopConversationSession, modifier: M
     val developerMode = LocalDeveloperMode.current
     val context = LocalContext.current
     val endpoint = session.link?.endpoint
-    var address by remember(endpoint) { mutableStateOf(endpoint?.address.orEmpty()) }
-    var fingerprint by remember(endpoint) { mutableStateOf(endpoint?.fingerprint.orEmpty()) }
+    var address by rememberSaveable(endpoint) { mutableStateOf(endpoint?.address.orEmpty()) }
+    var fingerprint by rememberSaveable(endpoint) { mutableStateOf(endpoint?.fingerprint.orEmpty()) }
     val usernameInput = remember(context) { accountInput(context, "用户名", false) }
     val passwordInput = remember(context) { accountInput(context, "密码", true) }
-    var register by remember { mutableStateOf(false) }
+    var register by rememberSaveable { mutableStateOf(false) }
+    var scanFailed by rememberSaveable { mutableStateOf(false) }
+    var cameraDenied by rememberSaveable { mutableStateOf(false) }
     val focus = LocalFocusManager.current
     val colors = MaterialTheme.colorScheme
+    val scanner = rememberLauncherForActivityResult(ScanContract()) { result ->
+        val contents = result.contents ?: return@rememberLauncherForActivityResult
+        val scanned = DesktopEndpoint.fromConnectionQr(contents)
+        if (scanned == null) {
+            scanFailed = true
+        } else {
+            address = scanned.address
+            fingerprint = scanned.fingerprint
+        }
+    }
+    val requestCamera = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        cameraDenied = !granted
+        if (granted) {
+            scanner.launch(ScanOptions().setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                .setPrompt("请对准电脑控制台上的连接二维码").setBeepEnabled(false))
+        }
+    }
     DisposableEffect(context) {
         val window = (context as? ComponentActivity)?.window
         val alreadySecure = window != null && window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE != 0
@@ -447,7 +472,14 @@ internal fun DesktopPairingForm(session: DesktopConversationSession, modifier: M
     ) {
         Text("电脑配对", style = MaterialTheme.typography.headlineSmall)
         Text(connectionText(session, developerMode))
-        Text("请将手机和电脑接入同一局域网，并填写电脑接收服务显示的地址和证书指纹。")
+        Text("扫描电脑控制台显示的连接二维码，或手动填写地址和证书指纹。手机和电脑需接入同一局域网。")
+        Button(enabled = !session.busy, onClick = {
+            focus.clearFocus()
+            scanFailed = false
+            requestCamera.launch(Manifest.permission.CAMERA)
+        }) { Text("扫描连接二维码") }
+        if (scanFailed) Text("二维码无效，请扫描电脑控制台显示的连接二维码。", color = colors.error)
+        if (cameraDenied) Text("请在系统设置允许使用相机，或手动填写连接信息。", color = colors.error)
         session.device?.let {
             val label = if (developerMode) "本机设备 ID" else "手机核对编号"
             SelectionContainer { Text("$label ${it.id}", style = MaterialTheme.typography.bodySmall) }

@@ -13,6 +13,7 @@ import tkinter as tk
 from argparse import ArgumentTypeError
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from io import BytesIO
 from pathlib import Path
 from queue import Empty, Queue
 from time import monotonic
@@ -79,6 +80,7 @@ class DesktopConsole:
         self.output = Queue(maxsize=500)
         self.receiver_context = None
         self.server = None
+        self.connection_qr_window = None
         self.operation = self.refresh = self.test_run = None
         self.build_project = None
         self.active = self.closing = False
@@ -244,6 +246,7 @@ class DesktopConsole:
         row = self.bar(page)
         self.copy_field(row, "电脑地址", self.endpoint, 25)
         self.copy_field(row, "Android 地址", self.phone_endpoint, 25)
+        self.button(row, "显示连接二维码", self.show_connection_qr, receiver=True)
         self.copy_field(self.bar(page), "证书 SHA-256", self.fingerprint, 65)
         row = self.bar(page)
         self.button(row, "生成配对码", lambda: self.receiver_action("已生成配对码", "open_pairing"), receiver=True)
@@ -401,6 +404,32 @@ class DesktopConsole:
         self.active = True
         self.service_state.set(f"监听中  ·  {host}:{port}")
 
+    def show_connection_qr(self):
+        if self.connection_qr_window is not None and self.connection_qr_window.winfo_exists():
+            self.connection_qr_window.lift()
+            return
+        try:
+            import segno
+        except ModuleNotFoundError:
+            self.feedback.set("显示二维码前，请运行 python -m pip install -r scripts/requirements-desktop-console.txt")
+            return
+
+        address = self.phone_endpoint.get()
+        payload = f"plugin-workshop-desktop:v1|{address}|{self.fingerprint.get()}"
+        png = BytesIO()
+        segno.make_qr(payload, error="m").save(png, kind="png", scale=7)
+
+        window = tk.Toplevel(self.root)
+        self.connection_qr_window = window
+        window.title("连接二维码")
+        window.transient(self.root)
+        window.resizable(False, False)
+        window.bind("<Escape>", lambda _: window.destroy())
+        window.qr_image = tk.PhotoImage(master=window, data=png.getvalue(), format="png")
+        ttk.Label(window, text="在 Android 的「连接电脑」中扫描", padding=(12, 12, 12, 4)).pack()
+        ttk.Label(window, image=window.qr_image).pack(padx=12)
+        ttk.Label(window, text=address, padding=(12, 4, 12, 12)).pack()
+
     def stop_receiver(self):
         if self.receiver_context is not None:
             context, self.receiver_context = self.receiver_context, None
@@ -412,6 +441,9 @@ class DesktopConsole:
 
     def stopped(self, _):
         self.active = False
+        if self.connection_qr_window is not None and self.connection_qr_window.winfo_exists():
+            self.connection_qr_window.destroy()
+        self.connection_qr_window = None
         self.service_state.set("接收服务已停止")
         for field in (self.endpoint, self.phone_endpoint, self.fingerprint):
             field.set("—")
