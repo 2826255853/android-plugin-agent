@@ -193,7 +193,7 @@ def android_acceptance(serial):
     phone.adb("install", str(gradle / "app/build/outputs/apk/debug/app-debug.apk"))
     reverse = None
     try:
-        phone.launch()
+        phone.launch(developer_mode=True)
         phone.tap("随手记")
         phone.tap("发送")
         phone.expect("电脑配对")

@@ -38,9 +38,10 @@ internal fun WorkshopPlugins(
     onDiagnostics: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
+    val developerMode = LocalDeveloperMode.current
     Column(Modifier.fillMaxSize().background(colors.background).safeDrawingPadding()) {
         WorkshopTopBar("我的插件", WorkshopGlyph.Back, "返回会话", onBack) {
-            Button(onClick = onImport, enabled = !busy) { Text("导入 ZIP") }
+            Button(onClick = onImport, enabled = !busy) { Text(if (developerMode) "导入 ZIP" else "导入插件") }
         }
         LazyColumn(
             modifier = Modifier.weight(1f).fillMaxWidth(),
@@ -66,7 +67,8 @@ internal fun WorkshopPlugins(
                     ) {
                         PluginMark()
                         Text("暂无已安装插件", style = MaterialTheme.typography.titleLarge)
-                        Text("导入电脑上准备好的 ZIP 插件包。", color = colors.onSurfaceVariant)
+                        Text(if (developerMode) "导入电脑上准备好的 ZIP 插件包。" else "导入电脑上准备好的插件包。",
+                            color = colors.onSurfaceVariant)
                     }
                 }
             }
@@ -85,7 +87,9 @@ internal fun WorkshopPlugins(
                             PluginMark()
                             Column(Modifier.weight(1f)) {
                                 Text("${plugin.name}  ${plugin.version}", style = MaterialTheme.typography.titleMedium)
-                                Text(plugin.id, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                                if (developerMode) {
+                                    Text(plugin.id, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                                }
                             }
                         }
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
@@ -99,9 +103,11 @@ internal fun WorkshopPlugins(
                 }
             }
         }
-        TextButton(onClick = onDiagnostics, modifier = Modifier.align(Alignment.End).padding(end = 16.dp, bottom = 6.dp)) {
-            WorkshopIcon(WorkshopGlyph.Flask, colors.primary, Modifier.size(18.dp))
-            Text("桥接实验", Modifier.padding(start = 6.dp))
+        if (developerMode) {
+            TextButton(onClick = onDiagnostics, modifier = Modifier.align(Alignment.End).padding(end = 16.dp, bottom = 6.dp)) {
+                WorkshopIcon(WorkshopGlyph.Flask, colors.primary, Modifier.size(18.dp))
+                Text("桥接实验", Modifier.padding(start = 6.dp))
+            }
         }
     }
 }

@@ -168,7 +168,7 @@ internal class DesktopConversationSession private constructor(context: Context) 
     }
 
     fun retry() = work {
-        if (!drain(includeRetries = true)) notice = "当前没有可重试的消息，请核对配对状态或稍后再试。"
+        if (!drain(includeRetries = true)) notice = "NO_RETRYABLE_MESSAGES"
     }
 
     fun refreshDialogue() = work { syncDialogue() }
@@ -209,7 +209,7 @@ internal class DesktopConversationSession private constructor(context: Context) 
             throw cancelled
         } catch (_: Exception) {
             io { candidateStore.interrupt(candidate.key) }
-            if (project == selected) candidateNotice = candidateFailureText("CANDIDATE_STORAGE")
+            if (project == selected) candidateNotice = "CANDIDATE_STORAGE"
         } finally {
             downloadingCandidate = null
             scheduleCandidateExpiry()
@@ -224,11 +224,11 @@ internal class DesktopConversationSession private constructor(context: Context) 
         try {
             io { candidateStore.verify(candidate.key) }
         } catch (failure: DesktopFailure) {
-            if (project == selected) candidateNotice = candidateFailureText(failure.code)
+            if (project == selected) candidateNotice = failure.code
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
-            if (project == selected) candidateNotice = candidateFailureText("CANDIDATE_STORAGE")
+            if (project == selected) candidateNotice = "CANDIDATE_STORAGE"
         } finally {
             scheduleCandidateExpiry()
             loadCandidates(selected)
@@ -264,7 +264,7 @@ internal class DesktopConversationSession private constructor(context: Context) 
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
-            if (project == selected) candidateNotice = candidateFailureText("CANDIDATE_STORAGE")
+            if (project == selected) candidateNotice = "CANDIDATE_STORAGE"
         } finally {
             importingCandidate = null
             scheduleCandidateExpiry()
@@ -284,7 +284,7 @@ internal class DesktopConversationSession private constructor(context: Context) 
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                if (project == selected) candidateNotice = candidateFailureText("CANDIDATE_STORAGE")
+                if (project == selected) candidateNotice = "CANDIDATE_STORAGE"
             } finally {
                 scheduleCandidateExpiry()
             }
@@ -333,11 +333,11 @@ internal class DesktopConversationSession private constructor(context: Context) 
             }
         } catch (failure: DesktopFailure) {
             if (failure.pairingLost) blockPairing(current, failure.code)
-            if (project == selected) candidateNotice = candidateFailureText(failure.code)
+            if (project == selected) candidateNotice = failure.code
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
-            if (project == selected) candidateNotice = candidateFailureText("CANDIDATE_STORAGE")
+            if (project == selected) candidateNotice = "CANDIDATE_STORAGE"
         } finally {
             scheduleCandidateExpiry()
             loadCandidates(selected)
@@ -364,7 +364,7 @@ internal class DesktopConversationSession private constructor(context: Context) 
         }
         if (project == selected && state != "cancelled" &&
             !(state in setOf("expired", "revoked") && failure.code == "INVALID_STATE")
-        ) candidateNotice = candidateFailureText(failure.code)
+        ) candidateNotice = failure.code
     }
 
     private suspend fun loadCandidates(selected: DesktopProject) {
@@ -388,7 +388,7 @@ internal class DesktopConversationSession private constructor(context: Context) 
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                candidateNotice = candidateFailureText("CANDIDATE_STORAGE")
+                candidateNotice = "CANDIDATE_STORAGE"
             }
         }
     }
@@ -415,7 +415,7 @@ internal class DesktopConversationSession private constructor(context: Context) 
             }
             if (failure.code in dialogueRefreshErrors) {
                 syncDialogue()
-                if (project == selected) dialogueNotice = desktopFailureText(failure.code)
+                if (project == selected) dialogueNotice = failure.code
                 return@work
             }
             throw failure
@@ -468,10 +468,10 @@ internal class DesktopConversationSession private constructor(context: Context) 
                 failureCode
             }
             connection = "CONNECTED"
-            if (refreshFailure != null && project == selected) dialogueNotice = desktopFailureText(refreshFailure)
+            if (refreshFailure != null && project == selected) dialogueNotice = refreshFailure
         } catch (failure: DesktopFailure) {
             if (failure.pairingLost) blockPairing(current, failure.code)
-            if (project == selected) dialogueNotice = desktopFailureText(failure.code)
+            if (project == selected) dialogueNotice = failure.code
         } finally {
             val updated = io { store.dialogueHeads(selected.id) }
             val rejected = io { store.rejectedDialogues(selected.id) }
@@ -535,7 +535,7 @@ internal class DesktopConversationSession private constructor(context: Context) 
         } catch (failure: DesktopFailure) {
             if (failure.pairingLost) blockPairing(current, failure.code)
             if (updated == current || failure.pairingLost) connection = failure.code
-            else notice = desktopFailureText(failure.code)
+            else notice = failure.code
             return false
         }
     }
@@ -573,12 +573,12 @@ internal class DesktopConversationSession private constructor(context: Context) 
             try {
                 action()
             } catch (failure: DesktopFailure) {
-                notice = desktopFailureText(failure.code)
+                notice = failure.code
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
                 // Exception details can contain message or credential material.
-                notice = "无法读取或保存会话或配对数据，请重试。"
+                notice = "CONVERSATION_STORAGE"
             } finally {
                 busy = false
             }
@@ -600,19 +600,46 @@ private val DesktopFailure.pairingLost: Boolean
 
 private val dialogueRefreshErrors = setOf("STALE_EVENT", "EXPIRED_EVENT", "SPEC_MISMATCH", "INVALID_STATE")
 
-private fun candidateFailureText(code: String) = when (code) {
+internal fun candidateFailureText(code: String, developerMode: Boolean) = when (code) {
     "DELIVERY_EXPIRED" -> "候选包已过期。"
     "DELIVERY_REVOKED" -> "电脑已撤销候选包。"
     "DELIVERY_NOT_FOUND" -> "电脑当前找不到此候选包。"
-    "DELIVERY_BINDING_MISMATCH" -> "候选回执与配对、项目或原回执不一致。"
-    "DELIVERY_RANGE_INVALID" -> "电脑拒绝了候选包的字节范围。"
-    "CANDIDATE_STORAGE" -> "无法读取或保存候选包暂存。"
+    "DELIVERY_BINDING_MISMATCH" -> if (developerMode) "候选回执与配对、项目或原回执不一致。"
+        else "此插件包与当前项目或电脑不匹配，请刷新列表后重试。"
+    "DELIVERY_RANGE_INVALID" -> if (developerMode) "电脑拒绝了候选包的字节范围。"
+        else "电脑无法继续提供这个下载，请刷新列表后重试。"
+    "CANDIDATE_STORAGE" -> if (developerMode) "无法读取或保存候选包暂存。" else "手机无法读取或保存插件包。"
     "DESKTOP_INTERRUPTED", "DESKTOP_TIMEOUT" -> "候选包传输中断，可续传。"
     "INTERNAL_ERROR", "RATE_LIMITED" -> "电脑暂时无法提供候选包，请稍后重试。"
-    else -> desktopFailureText(code)
+    else -> desktopFailureText(code, developerMode)
 }
 
-internal fun desktopFailureText(code: String) = when (code) {
+internal fun desktopFailureText(code: String, developerMode: Boolean): String {
+    if (!developerMode) {
+        when (code) {
+            "DESKTOP_ADDRESS" -> return "请输入电脑上显示的完整连接地址。"
+            "DESKTOP_FINGERPRINT" -> return "请输入电脑上显示的完整证书指纹。"
+            "PAIRING_EXPIRED" -> return "配对已过期，请重新配对。"
+            "AUTH_REQUIRED" -> return "电脑拒绝了本次连接，请重新配对。"
+            "TLS_UNAVAILABLE" -> return "当前系统版本无法与电脑建立安全连接。"
+            "DESKTOP_TLS" -> return "无法安全连接电脑，请核对电脑端显示的连接信息。"
+            "DESKTOP_UNREACHABLE" -> return "无法连接电脑，请检查网络和电脑端是否已启动。"
+            "MESSAGE_ID_CONFLICT", "MESSAGE_SEQUENCE_CONFLICT" -> return "此消息与电脑保存的记录冲突，请重新发送。"
+            "SESSION_NOT_FOUND" -> return "电脑暂时没有这段对话的更新，请稍后刷新。"
+            "STALE_EVENT", "SPEC_MISMATCH", "INVALID_STATE" -> return "内容已更新，请刷新对话后重新查看。"
+            "EXPIRED_EVENT" -> return "本次确认或提问已过期，请刷新对话后再提交。"
+            "DIALOGUE_PENDING" -> return "上一项操作尚未提交，请刷新对话后重试。"
+            "MODEL_INVALID_OUTPUT", "MODEL_OUTPUT_TOO_LARGE" -> return "暂时无法整理出插件方案，请简化需求后重新发送。"
+            "MODEL_AUTH_FAILED", "MODEL_CONFIG_INVALID" -> return "电脑端生成服务的设置有误，请检查后重新发送。"
+            "MODEL_REQUEST_CONFLICT" -> return "本次请求与电脑端的对话记录冲突，请刷新对话后再发送。"
+        }
+    }
+    return detailedDesktopFailureText(code)
+}
+
+private fun detailedDesktopFailureText(code: String) = when (code) {
+    "NO_RETRYABLE_MESSAGES" -> "当前没有可重试的消息，请核对配对状态或稍后再试。"
+    "CONVERSATION_STORAGE" -> "无法读取或保存会话或配对数据，请重试。"
     "DESKTOP_ADDRESS" -> "请输入 HTTPS 地址、局域网 IPv4 和端口。"
     "DESKTOP_FINGERPRINT" -> "请输入电脑显示的 64 位证书指纹。"
     "DESKTOP_CODE" -> "请输入六位配对码。"

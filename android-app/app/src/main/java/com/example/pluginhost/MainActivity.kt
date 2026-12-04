@@ -103,11 +103,14 @@ class MainActivity : ComponentActivity() {
             applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0,
         )
 
+        val preferences = getSharedPreferences("workshop_settings", MODE_PRIVATE)
+        var developerMode by mutableStateOf(preferences.getBoolean("developer_mode", false))
         setContent {
-            WorkshopTheme {
+            WorkshopTheme(developerMode) {
                 val context = LocalContext.current
                 val installed = remember { mutableStateListOf<LocalPluginStore.Installed>() }
                 var packageStatus by remember { mutableStateOf("") }
+                var packageError by remember { mutableStateOf<String?>(null) }
                 var candidate by remember { mutableStateOf<LocalPluginStore.Installed?>(null) }
                 var packageBusy by remember { mutableStateOf(false) }
                 var rollbackTarget by remember { mutableStateOf<LocalPluginStore.Installed?>(null) }
@@ -136,6 +139,7 @@ class MainActivity : ComponentActivity() {
                 }
                 val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
                     if (uri != null) {
+                        packageError = null
                         packageBusy = true
                         packageStatus = "正在校验插件包…"
                         io.execute {
@@ -159,7 +163,8 @@ class MainActivity : ComponentActivity() {
                                                 }
                                             } catch (e: LocalPluginStore.ImportFailure) {
                                                 runOnUiThread {
-                                                    packageStatus = pluginImportError(e.code)
+                                                    packageStatus = ""
+                                                    packageError = e.code
                                                     candidate = null
                                                     packageBusy = false
                                                 }
@@ -168,13 +173,19 @@ class MainActivity : ComponentActivity() {
                                     } else packageBusy = false
                                 }
                             } catch (e: LocalPluginStore.ImportFailure) {
-                                runOnUiThread { packageStatus = pluginImportError(e.code); packageBusy = false }
+                                runOnUiThread {
+                                    packageStatus = ""
+                                    packageError = e.code
+                                    packageBusy = false
+                                }
                             }
                         }
                     }
                 }
-                LaunchedEffect(page) {
-                    if (page == HostPage.Plugins) {
+                LaunchedEffect(page, developerMode) {
+                    if (page == HostPage.Diagnostics && !developerMode) {
+                        page = HostPage.Plugins
+                    } else if (page == HostPage.Plugins) {
                         io.execute {
                             val records = pluginStore.list()
                             runOnUiThread {
@@ -219,11 +230,15 @@ class MainActivity : ComponentActivity() {
                                 ) { Text(if (granted) "撤销写入授权" else "授权写入") }
                             }
                         }
-                        Text(
-                            if (bridgeSupported) "仅授予清单已声明的能力；授权只在本次打开期间有效。返回列表会撤销全部授权。"
-                            else "当前 WebView 不支持安全桥接，插件数据能力已关闭。",
-                            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
-                        )
+                        if (developerMode || active.capabilities.any { it == "data.read" || it == "data.write" }) {
+                            val permissionNote = when {
+                                !bridgeSupported && developerMode -> "当前 WebView 不支持安全桥接，插件数据能力已关闭。"
+                                !bridgeSupported -> "当前设备无法让插件读取或保存数据。"
+                                developerMode -> "仅授予清单已声明的能力；授权只在本次打开期间有效。返回列表会撤销全部授权。"
+                                else -> "授权只在本次打开插件期间有效。"
+                            }
+                            Text(permissionNote, modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp))
+                        }
                         AndroidView(
                             modifier = Modifier.fillMaxSize(),
                             factory = { viewContext -> createPluginWebView(viewContext, active) },
@@ -236,12 +251,18 @@ class MainActivity : ComponentActivity() {
                     }
                 } else if (page == HostPage.Chat) {
                     screenState.SaveableStateProvider("chat") {
-                        WorkshopChat(onOpenPlugins = { page = HostPage.Plugins })
+                        WorkshopChat(
+                            onOpenPlugins = { page = HostPage.Plugins },
+                            onDeveloperModeChange = { enabled ->
+                                preferences.edit().putBoolean("developer_mode", enabled).apply()
+                                developerMode = enabled
+                            },
+                        )
                     }
-                } else if (page == HostPage.Plugins) {
+                } else if (page == HostPage.Plugins || !developerMode) {
                     WorkshopPlugins(
                         installed = installed,
-                        status = packageStatus,
+                        status = packageStatus + packageError?.let { pluginImportError(it, developerMode) }.orEmpty(),
                         busy = packageBusy,
                         onBack = { page = HostPage.Chat },
                         onImport = {
@@ -308,7 +329,8 @@ class MainActivity : ComponentActivity() {
                             } else {
                                 "数据结构发生变化，更新后无法回退到旧版。"
                             }
-                            Text("${checked.id}\n${old.version} → ${checked.version}\n更新保留现有插件数据。$rollbackInfo")
+                            val identity = if (developerMode) checked.id else checked.name
+                            Text("$identity\n${old.version} → ${checked.version}\n更新保留现有插件数据。$rollbackInfo")
                         },
                         confirmButton = { Button(onClick = {
                             candidate = null; packageStatus = "正在安装更新…"
@@ -323,7 +345,11 @@ class MainActivity : ComponentActivity() {
                                         packageStatus = "更新完成：${result.name} ${result.version}"
                                     }
                                 } catch (e: LocalPluginStore.ImportFailure) {
-                                    runOnUiThread { packageStatus = pluginImportError(e.code); packageBusy = false }
+                                    runOnUiThread {
+                                        packageStatus = ""
+                                        packageError = e.code
+                                        packageBusy = false
+                                    }
                                 }
                             }
                         }) { Text("更新") } },
@@ -335,12 +361,18 @@ class MainActivity : ComponentActivity() {
                         onDismissRequest = { rollbackTarget = null },
                         title = { Text("确认回退插件") },
                         text = {
-                            Text("${plugin.id}\n${plugin.version} → ${plugin.rollbackVersion}\n" +
-                                "替换当前安装资源，保留全部现有记录及页面存储，包括更新后新增的数据。")
+                            val identity = if (developerMode) plugin.id else plugin.name
+                            val explanation = if (developerMode) {
+                                "替换当前安装资源，保留全部现有记录及页面存储，包括更新后新增的数据。"
+                            } else {
+                                "恢复旧版本，保留现有数据，包括更新后新增的数据。"
+                            }
+                            Text("$identity\n${plugin.version} → ${plugin.rollbackVersion}\n$explanation")
                         },
                         confirmButton = {
                             Button(onClick = {
                                 rollbackTarget = null
+                                packageError = null
                                 packageBusy = true
                                 packageStatus = "正在回退插件…"
                                 io.execute {
@@ -358,7 +390,8 @@ class MainActivity : ComponentActivity() {
                                             installed.clear()
                                             installed.addAll(records)
                                             packageBusy = false
-                                            packageStatus = "回退失败。${pluginImportError(e.code)}"
+                                            packageStatus = "回退失败。"
+                                            packageError = e.code
                                         }
                                     }
                                 }
@@ -373,7 +406,11 @@ class MainActivity : ComponentActivity() {
                         title = { Text("移除插件？") },
                         text = {
                             Column {
-                                Text("将移除 ${plugin.name}（${plugin.id}）的安装资源及可回退版本。宿主笔记数据和页面来源存储默认保留，可在以后重新安装同一 ID 的插件时继续使用。")
+                                Text(if (developerMode) {
+                                    "将移除 ${plugin.name}（${plugin.id}）的安装资源及可回退版本。宿主笔记数据和页面来源存储默认保留，可在以后重新安装同一 ID 的插件时继续使用。"
+                                } else {
+                                    "将移除 ${plugin.name} 及可恢复的旧版本。默认保留插件数据，重新安装后可继续使用。"
+                                })
                                 Row(
                                     modifier = Modifier.fillMaxWidth().toggleable(
                                         value = deletePluginData,
@@ -387,15 +424,19 @@ class MainActivity : ComponentActivity() {
                                         enabled = webStorageClearSupported,
                                         onCheckedChange = null,
                                     )
-                                    Text("同时永久删除此插件的宿主数据和页面来源存储", modifier = Modifier.padding(top = 12.dp))
+                                    Text(if (developerMode) "同时永久删除此插件的宿主数据和页面来源存储" else "同时永久删除插件数据",
+                                        modifier = Modifier.padding(top = 12.dp))
                                 }
-                                if (!webStorageClearSupported) Text("当前 WebView 不支持按来源清理页面数据，删除选项不可用。")
-                                if (deletePluginData) Text("此操作不可恢复；只有在安装资源移除成功后才会删除数据。")
+                                if (!webStorageClearSupported) Text(if (developerMode) {
+                                    "当前 WebView 不支持按来源清理页面数据，删除选项不可用。"
+                                } else "当前设备无法单独清除该插件的数据。")
+                                if (deletePluginData) Text("插件移除成功后，数据将永久删除。")
                             }
                         },
                         confirmButton = {
                             Button(onClick = {
                                 removeTarget = null
+                                packageError = null
                                 packageBusy = true
                                 packageStatus = "正在移除 ${plugin.name}…"
                                 val deleteData = deletePluginData
@@ -411,16 +452,16 @@ class MainActivity : ComponentActivity() {
                                         if (removed) {
                                             installed.removeAll { it.id == plugin.id }
                                             packageStatus = when {
-                                                !deleteData -> "已移除安装资源，插件数据已保留：${plugin.name}"
-                                                dataDeleted -> "已移除安装资源并永久删除插件数据：${plugin.name}"
-                                                else -> "安装资源已移除，但页面来源数据清理未完成；宿主数据仍保留，可重新安装后重试。"
+                                                !deleteData -> "已移除 ${plugin.name}，插件数据已保留。"
+                                                dataDeleted -> "已移除 ${plugin.name} 并永久删除插件数据。"
+                                                else -> "插件已移除，数据清理未完成。可重新安装后重试。"
                                             }
                                         } else {
                                             packageStatus = "移除失败，插件仍保留。"
                                         }
                                     }
                                 }
-                            }) { Text("移除安装资源") }
+                            }) { Text(if (developerMode) "移除安装资源" else "移除插件") }
                         },
                         dismissButton = { Button(onClick = { removeTarget = null; deletePluginData = false }) { Text("取消") } },
                     )
@@ -770,24 +811,26 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-internal fun pluginImportError(code: String) = when (code) {
-    "DELIVERY_ARCHIVE_CHANGED" -> "暂存 ZIP 大小或 SHA-256 与交付回执不一致。"
+internal fun pluginImportError(code: String, developerMode: Boolean) = when (code) {
+    "DELIVERY_ARCHIVE_CHANGED" -> if (developerMode) "暂存 ZIP 大小或 SHA-256 与交付回执不一致。"
+        else "下载的插件包与电脑提供的版本不一致，请重新下载。"
     "PACKAGE_CORRUPT" -> "插件包损坏或格式不支持。"
     "PACKAGE_LIMIT_EXCEEDED" -> "插件包超过大小或解压限制。"
     "PACKAGE_ENTRY_INVALID" -> "插件包包含不允许的路径或文件类型。"
     "PACKAGE_DUPLICATE_ENTRY" -> "插件包包含重复文件。"
-    "MANIFEST_MISSING" -> "插件包缺少根目录 manifest.json。"
-    "MANIFEST_INVALID" -> "插件清单无效。"
-    "MANIFEST_VERSION_UNSUPPORTED" -> "插件清单版本暂不支持。"
-    "INCOMPATIBLE_HOST_API" -> "插件要求的宿主接口版本不兼容。"
-    "CAPABILITY_UNKNOWN" -> "插件声明了未知能力。"
+    "MANIFEST_MISSING" -> if (developerMode) "插件包缺少根目录 manifest.json。" else "插件包缺少安装所需的信息。"
+    "MANIFEST_INVALID" -> if (developerMode) "插件清单无效。" else "插件的安装信息无效。"
+    "MANIFEST_VERSION_UNSUPPORTED" -> if (developerMode) "插件清单版本暂不支持。" else "此插件使用了暂不支持的安装格式。"
+    "INCOMPATIBLE_HOST_API" -> if (developerMode) "插件要求的宿主接口版本不兼容。" else "此插件与当前应用版本不兼容。"
+    "CAPABILITY_UNKNOWN" -> if (developerMode) "插件声明了未知能力。" else "插件需要当前应用不支持的权限。"
     "RESOURCE_MISSING" -> "插件缺少清单声明的资源。"
     "RESOURCE_UNDECLARED" -> "插件包含未声明的资源。"
-    "RESOURCE_HASH_MISMATCH" -> "插件资源摘要校验失败。"
+    "RESOURCE_HASH_MISMATCH" -> if (developerMode) "插件资源摘要校验失败。" else "插件文件与安装信息不符。"
     "RESOURCE_REFERENCE_INVALID" -> "插件页面引用了缺失或外部资源。"
     "PLUGIN_VERSION_NOT_NEWER" -> "已安装相同或更新版本，未覆盖现有插件。"
     "INSTALLATION_CHANGED" -> "安装状态已变化，请重新选择。"
     "ROLLBACK_UNAVAILABLE" -> "没有可用的上一版本，现有插件保持不变。"
-    "DATA_MODEL_INCOMPATIBLE" -> "新版本的数据模型不兼容，现有插件保持不变。"
-    else -> "插件导入失败（$code）。"
+    "DATA_MODEL_INCOMPATIBLE" -> if (developerMode) "新版本的数据模型不兼容，现有插件保持不变。"
+        else "新版本无法使用现有数据，已保留当前版本。"
+    else -> if (developerMode) "插件导入失败（$code）。" else "插件导入失败。"
 }

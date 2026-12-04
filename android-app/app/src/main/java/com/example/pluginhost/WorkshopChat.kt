@@ -26,6 +26,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -41,6 +42,7 @@ import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberDrawerState
@@ -64,6 +66,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
@@ -74,10 +77,12 @@ import kotlinx.coroutines.launch
 import org.json.JSONObject
 
 @Composable
-internal fun WorkshopChat(onOpenPlugins: () -> Unit) {
+internal fun WorkshopChat(onOpenPlugins: () -> Unit, onDeveloperModeChange: (Boolean) -> Unit) {
     val session = rememberDesktopSession()
+    val developerMode = LocalDeveloperMode.current
     var showPairing by rememberSaveable { mutableStateOf(false) }
     var showNewProject by rememberSaveable { mutableStateOf(false) }
+    var showSettings by rememberSaveable { mutableStateOf(false) }
     var draft by rememberSaveable { mutableStateOf("") }
     var draftTitle by rememberSaveable { mutableStateOf<String?>(null) }
     val drawer = rememberDrawerState(DrawerValue.Closed)
@@ -115,6 +120,10 @@ internal fun WorkshopChat(onOpenPlugins: () -> Unit) {
                         drawer.close()
                         onOpenPlugins()
                     }
+                },
+                onSettings = {
+                    showSettings = true
+                    scope.launch { drawer.close() }
                 },
                 onProject = {
                     focus.clearFocus()
@@ -165,8 +174,8 @@ internal fun WorkshopChat(onOpenPlugins: () -> Unit) {
                                     draftTitle = it.title
                                 },
                             )
-                            connectionProblem(session)?.let { WorkshopNotice(it) }
-                            session.notice?.let { WorkshopNotice(it) }
+                            connectionProblem(session, developerMode)?.let { WorkshopNotice(it) }
+                            session.notice?.let { WorkshopNotice(desktopFailureText(it, developerMode)) }
                         }
                         WorkshopComposer(
                             body = draft,
@@ -198,6 +207,28 @@ internal fun WorkshopChat(onOpenPlugins: () -> Unit) {
     if (showNewProject) {
         NewProjectDialog(session, onDismiss = { showNewProject = false })
     }
+    if (showSettings) {
+        AlertDialog(
+            onDismissRequest = { showSettings = false },
+            title = { Text("设置") },
+            text = {
+                Row(
+                    Modifier.fillMaxWidth()
+                        .toggleable(developerMode, role = Role.Switch, onValueChange = onDeveloperModeChange)
+                        .padding(vertical = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("开发者模式", style = MaterialTheme.typography.titleMedium)
+                        Text("显示技术详情和调试入口。", color = colors.onSurfaceVariant)
+                    }
+                    Switch(checked = developerMode, onCheckedChange = null)
+                }
+            },
+            confirmButton = { TextButton(onClick = { showSettings = false }) { Text("完成") } },
+        )
+    }
 }
 
 @Composable
@@ -212,10 +243,10 @@ private fun projectName(body: String): String {
     return if (count > 24) firstLine.substring(0, firstLine.offsetByCodePoints(0, 24)) + "…" else firstLine
 }
 
-private fun connectionProblem(session: DesktopConversationSession): String? {
+private fun connectionProblem(session: DesktopConversationSession, developerMode: Boolean): String? {
     val link = session.link ?: return null
     val status = link.blockedReason ?: session.connection
-    return status?.takeUnless { it == "CONNECTED" }?.let(::desktopFailureText)
+    return status?.takeUnless { it == "CONNECTED" }?.let { desktopFailureText(it, developerMode) }
 }
 
 @Composable
@@ -224,6 +255,7 @@ private fun WorkshopHistory(
     onDismiss: () -> Unit,
     onNew: () -> Unit,
     onPlugins: () -> Unit,
+    onSettings: () -> Unit,
     onProject: (DesktopProject) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -284,6 +316,7 @@ private fun WorkshopHistory(
                     }
                 }
             }
+            TextButton(onClick = onSettings, modifier = Modifier.fillMaxWidth()) { Text("设置") }
         }
     }
 }
@@ -508,6 +541,7 @@ private fun WorkshopThread(
     onSubmitted: (String) -> Unit,
 ) {
     val focus = LocalFocusManager.current
+    val developerMode = LocalDeveloperMode.current
     val messages = session.messages
     val scroll = rememberLazyListState()
     val newest = messages.lastOrNull()?.id
@@ -520,12 +554,13 @@ private fun WorkshopThread(
     val colors = MaterialTheme.colorScheme
     Column(Modifier.widthIn(max = 680.dp).fillMaxSize()) {
         if (!matches) WorkshopNotice("此项目关联另一台电脑，重新连接该电脑后可发送。")
-        connectionProblem(session)?.let { WorkshopNotice(it) }
-        session.notice?.let { WorkshopNotice(it) }
-        session.dialogueNotice?.let { WorkshopNotice(it) }
+        connectionProblem(session, developerMode)?.let { WorkshopNotice(it) }
+        session.notice?.let { WorkshopNotice(desktopFailureText(it, developerMode)) }
+        session.dialogueNotice?.let { WorkshopNotice(desktopFailureText(it, developerMode)) }
         TextButton(onClick = { showCandidates = true }, modifier = Modifier.padding(horizontal = 10.dp)) {
             val active = session.candidates.count { it.pending }
-            Text(if (active == 0) "候选包" else "候选包 ($active)")
+            val label = if (developerMode) "候选包" else "插件包"
+            Text(if (active == 0) label else "$label ($active)")
         }
         if (showCandidates) {
             DesktopCandidatePanel(session, canConnect) { showCandidates = false }
@@ -537,7 +572,7 @@ private fun WorkshopThread(
             ) {
                 if (canRetry) TextButton(enabled = !session.busy, onClick = session::retry) { Text("重试待发送消息") }
                 if (hasReceipts) TextButton(enabled = canConnect && !session.busy, onClick = session::refreshDialogue) {
-                    Text("刷新规格会话")
+                    Text(if (developerMode) "刷新规格会话" else "刷新对话")
                 }
             }
         }
@@ -586,13 +621,14 @@ private fun WorkshopTurn(
     projectId: String,
 ) {
     val colors = MaterialTheme.colorScheme
+    val developerMode = LocalDeveloperMode.current
     var details by rememberSaveable { mutableStateOf(false) }
     val delivery = when {
         sending -> "发送中"
         message.delivery == Delivery.RECEIVED -> "电脑已接收"
         message.delivery == Delivery.REJECTED -> "发送失败"
         message.delivery == Delivery.RETRYABLE && message.detail != "DESKTOP_OFFLINE" -> "发送失败，可重试"
-        else -> "本机排队"
+        else -> if (developerMode) "本机排队" else "等待发送"
     }
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(7.dp)) {
         Surface(
@@ -608,12 +644,15 @@ private fun WorkshopTurn(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(delivery, style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
-            TextButton(onClick = { details = !details }) { Text(if (details) "收起详情" else "消息详情") }
+            if (developerMode) {
+                TextButton(onClick = { details = !details }) { Text(if (details) "收起详情" else "消息详情") }
+            }
         }
         message.detail?.let {
-            Text(desktopFailureText(it), Modifier.align(Alignment.End), style = MaterialTheme.typography.bodySmall, color = colors.error)
+            Text(desktopFailureText(it, developerMode), Modifier.align(Alignment.End),
+                style = MaterialTheme.typography.bodySmall, color = colors.error)
         }
-        if (details) {
+        if (developerMode && details) {
             SelectionContainer {
                 Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text("项目 ID $projectId", style = MaterialTheme.typography.bodySmall)
@@ -667,7 +706,7 @@ private fun WorkshopTurn(
                             } else if (message.delivery == Delivery.RECEIVED && event.optString("type") == "desktop.review") {
                                 var reviewing by remember(event.getString("eventId")) { mutableStateOf(false) }
                                 Button(enabled = !session.busy, onClick = { reviewing = true }) {
-                                    Text("审阅完整规格")
+                                    Text(if (developerMode) "审阅完整规格" else "查看插件方案")
                                 }
                                 if (reviewing) DesktopSpecReview(event, onDismiss = { reviewing = false }) { decision ->
                                     reviewing = false

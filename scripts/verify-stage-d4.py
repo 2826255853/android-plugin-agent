@@ -180,7 +180,7 @@ def acceptance(phone, home):
     store = TaskStore(home / "tasks")
     fault = home / "reply-fault"
     codes = []
-    phone.launch()
+    phone.launch(developer_mode=True)
     with Console(home, "127.0.0.1", reply_fault=fault, task_store=store.root) as receiver:
         port = receiver.address[1]
         route = f"tcp:{port}"

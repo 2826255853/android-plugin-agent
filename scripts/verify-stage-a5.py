@@ -90,14 +90,32 @@ class Android:
         if "mInputShown=true" in self.shell("dumpsys", "input_method"):
             self.shell("input", "keyevent", "KEYCODE_BACK")
 
-    def launch(self, *, reopen=False, connected=None):
+    def launch(self, *, reopen=False, connected=None, developer_mode=None):
         self.shell("am", "force-stop", APP)
         self.shell("am", "start", "-W", "-n", f"{APP}/com.example.pluginhost.MainActivity")
         self.expect("打开会话菜单", "试试这些灵感")
+        if developer_mode is not None:
+            self.set_developer_mode(developer_mode)
         if connected:
             self.check_connection(connected)
         if reopen:
             self.open_project("A5 acceptance project")
+
+    def set_developer_mode(self, enabled: bool, *, previous=None):
+        self.tap("打开会话菜单")
+        self.tap("设置")
+
+        def mode():
+            switch, = (node for node in self.expect("开发者模式") if node.get("checkable") == "true")
+            return switch.get("checked") == "true"
+
+        current = mode()
+        if previous is not None:
+            assert current == previous, "Unexpected developer mode preference"
+        if current != enabled:
+            self.tap("开发者模式")
+            wait_for(lambda: mode() == enabled, "developer mode switch")
+        self.tap("完成")
 
     def open_project(self, title: str):
         self.tap("打开会话菜单")
@@ -234,7 +252,7 @@ def run(phone: Android, home: Path):
     fault = home / "reply-fault"
     codes = []
     audit = []
-    phone.launch()
+    phone.launch(developer_mode=True)
     with Console(home, "127.0.0.1", reply_fault=fault) as receiver:
         pin, port = receiver.pin, receiver.address[1]
         original_address = f"https://10.0.2.2:{port}"

@@ -283,7 +283,7 @@ def android_acceptance(serial):
         with TemporaryDirectory(prefix="stage-b7-android-") as temporary:
             home = Path(temporary)
             store = home / "projects"
-            phone.launch()
+            phone.launch(developer_mode=True)
             with B3["Console"](home, "127.0.0.1", spec_store=store, model_budget=RESERVE) as receiver:
                 port = receiver.address[1]
                 A5["pair"](phone, receiver, pairing_codes, address=f"https://10.0.2.2:{port}")

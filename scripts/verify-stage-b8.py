@@ -126,7 +126,7 @@ def android_acceptance(serial):
             downstream_before = downstream_files(default_store)
             notes_title = "B8 weekly notes"
             contacts_title = "B8 contact alternative"
-            phone.launch()
+            phone.launch(developer_mode=True)
             with Console(home, "127.0.0.1", spec_store=store) as receiver:
                 port = receiver.address[1]
                 reverse = f"tcp:{port}"

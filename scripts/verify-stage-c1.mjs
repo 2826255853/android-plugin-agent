@@ -3,12 +3,14 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { enableDeveloperMode } from './android-developer-mode.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const [packagePath, serial] = process.argv.slice(2);
 assert(packagePath && serial?.startsWith('emulator-'), 'Usage: verify-stage-c1.mjs <package.zip> <emulator-serial>');
 const adbPath = process.env.ADB ?? join(process.env.LOCALAPPDATA ?? '', 'Android/Sdk/platform-tools/adb.exe');
 const appId = 'com.example.pluginhost';
+let restoreDeveloperMode;
 const pluginId = 'org.generated.manual-contacts';
 const zipName = 'c1-manual-contacts.zip';
 const uiFile = '/sdcard/c1-manual-contacts.xml';
@@ -48,6 +50,7 @@ async function tap(text) {
 }
 async function enterLibrary() {
   await adb('shell', 'am', 'start', '-W', '-n', `${appId}/.MainActivity`);
+  restoreDeveloperMode ??= await enableDeveloperMode(adb, tap, appId);
   await until(() => nodes().some(item => item.text === '我的插件'
     || ['打开会话菜单', '关闭会话菜单'].includes(item.description)), 'host navigation');
   if (!nodes().some(item => item.text === '我的插件')) await tap('打开会话菜单');
@@ -185,4 +188,5 @@ try {
   }
   adb('shell', 'rm', '-f', `/sdcard/Download/${zipName}`);
   if (forwarded) adb('forward', '--remove', `tcp:${forwarded}`);
+  await restoreDeveloperMode?.();
 }

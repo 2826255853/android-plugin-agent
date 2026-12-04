@@ -19,6 +19,7 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
@@ -39,8 +40,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 
+internal val LocalDeveloperMode = compositionLocalOf { false }
+
 @Composable
-internal fun WorkshopTheme(content: @Composable () -> Unit) {
+internal fun WorkshopTheme(developerMode: Boolean, content: @Composable () -> Unit) {
     val defaults = Typography()
     val colors = if (isSystemInDarkTheme()) WorkshopDark else WorkshopLight
     MaterialTheme(
@@ -52,7 +55,11 @@ internal fun WorkshopTheme(content: @Composable () -> Unit) {
             headlineSmall = defaults.headlineSmall.copy(fontWeight = FontWeight.Bold),
         ),
     ) {
-        CompositionLocalProvider(LocalContentColor provides colors.onBackground, content = content)
+        CompositionLocalProvider(
+            LocalContentColor provides colors.onBackground,
+            LocalDeveloperMode provides developerMode,
+            content = content,
+        )
     }
 }
 

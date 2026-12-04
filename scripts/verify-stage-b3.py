@@ -241,7 +241,7 @@ def android(home, serial):
     phone.adb("install", str(gradle / "app/build/outputs/apk/debug/app-debug.apk"))
     reverse_port = None
     try:
-        phone.launch()
+        phone.launch(developer_mode=True)
         phone.tap("随手记")
         draft = "我想做一个随手记插件，可以新增、编辑和删除笔记，把内容保存在本机。"
         phone.expect(draft)

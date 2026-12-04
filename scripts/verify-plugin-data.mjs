@@ -7,6 +7,7 @@ import { dirname, join, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { existsSync } from 'node:fs';
+import { enableDeveloperMode } from './android-developer-mode.mjs';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const fixtureBuilder = join(repoRoot, 'scripts', 'build_stage14_fixture.py');
@@ -22,6 +23,7 @@ if (process.argv.includes('--preflight')) {
 const adbPath = process.env.ADB ?? join(process.env.LOCALAPPDATA ?? '', 'Android', 'Sdk', 'platform-tools', 'adb.exe');
 const serial = process.env.ANDROID_SERIAL ?? 'emulator-5554';
 const appId = 'com.example.pluginhost';
+let restoreDeveloperMode;
 const id = `org.example.stage14.run${randomBytes(4).toString('hex')}`;
 const secondId = `org.example.stage14.copy${randomBytes(4).toString('hex')}`;
 const dir = await mkdtemp(join(tmpdir(), 'stage14-acceptance-'));
@@ -263,6 +265,7 @@ try {
   adb('shell', 'am', 'force-stop', appId);
   const startApp = async () => {
     adb('shell', 'am', 'start', '-W', '-n', `${appId}/.MainActivity`);
+    restoreDeveloperMode ??= await enableDeveloperMode(adb, tapText, appId);
     await tapText('打开会话菜单');
     await tapText('我的插件');
   };
@@ -421,4 +424,5 @@ try {
   if (forwardedPort) spawnSync(adbPath, ['-s', serial, 'forward', '--remove', `tcp:${forwardedPort}`], { windowsHide: true });
   spawnSync(adbPath, ['-s', serial, 'shell', 'rm', '-f', `/sdcard/Download/${zipName}`, `/sdcard/Download/${updateZipName}`, `/sdcard/Download/${downgradeZipName}`, `/sdcard/Download/${incompatibleZipName}`, `/sdcard/Download/${secondZipName}`], { windowsHide: true });
   await rm(dir, { recursive: true, force: true });
+  await restoreDeveloperMode?.();
 }

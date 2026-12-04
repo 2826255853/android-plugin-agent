@@ -265,7 +265,7 @@ def android_acceptance(serial, confirmed_output=None):
         with TemporaryDirectory(prefix="stage-b6-android-") as scratch:
             home = Path(scratch)
             store = home / "projects"
-            phone.launch()
+            phone.launch(developer_mode=True)
             with b3["Console"](home, "127.0.0.1", spec_store=store) as receiver:
                 port = receiver.address[1]
                 reverse = f"tcp:{port}"

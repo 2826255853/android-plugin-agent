@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { enableDeveloperMode } from './android-developer-mode.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const [store, taskId, directory, serial, ...iterations] = process.argv.slice(2);
@@ -14,6 +15,7 @@ assert(iterations.length === 0 || iterations.length === 6, 'Supply all three Sta
 const adbPath = process.env.ADB ?? join(process.env.LOCALAPPDATA, 'Android/Sdk/platform-tools/adb.exe');
 const python = process.env.PYTHON ?? 'python';
 const appId = 'com.example.pluginhost';
+let restoreDeveloperMode;
 const adb = (...args) => execFileSync(adbPath, ['-s', serial, ...args], { encoding: 'utf8', windowsHide: true, timeout: 60000 });
 const adbBytes = (...args) => execFileSync(adbPath, ['-s', serial, ...args], { windowsHide: true, timeout: 60000 });
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -147,6 +149,7 @@ let cdp, forwarded;
 let installed = false;
 async function start() {
   adb('shell', 'am', 'start', '-W', '-n', `${appId}/.MainActivity`);
+  restoreDeveloperMode ??= await enableDeveloperMode(adb, tap, appId);
   await tap('打开会话菜单');
   await tap('我的插件');
 }
@@ -297,4 +300,5 @@ try {
   }
   adb('shell', 'rm', '-f', ...[remoteName, badName, ...iterationBuilds.map(build => build.remoteName)]
     .map(name => `/sdcard/Download/${name}`), uiPath);
+  await restoreDeveloperMode?.();
 }

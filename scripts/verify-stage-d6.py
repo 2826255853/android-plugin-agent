@@ -136,6 +136,9 @@ def simulate_result_gap(phone, home, row):
 def acceptance(phone, home):
     store = TaskStore(home / "tasks")
     phone.launch()
+    phone.set_developer_mode(True, previous=False)
+    phone.launch()
+    phone.set_developer_mode(True, previous=True)
     codes = []
     with D4["Console"](home, "127.0.0.1", task_store=store.root) as receiver:
         port = receiver.address[1]
@@ -187,6 +190,18 @@ def acceptance(phone, home):
             print("PASS initial import, duplicate confirmation, recorded result and separate grants", flush=True)
 
             phone.launch()
+            phone.set_developer_mode(False, previous=True)
+            phone.launch()
+            phone.set_developer_mode(False, previous=False)
+            phone.open_project(PROJECT)
+            phone.tap("插件包")
+            phone.expect("项目插件包", "查看安装结果")
+            phone.tap("查看安装结果")
+            nodes = phone.expect("安装成功", "返回列表", "可在「我的插件」中打开已安装的插件。")
+            assert not any("SHA-256" in node.get("text", "") or "交付 ID" in node.get("text", "") for node in nodes)
+            phone.launch(developer_mode=True)
+            print("PASS developer mode defaults off, persists both ways and controls installed package details", flush=True)
+
             phone.open_project(PROJECT)
             open_candidates()
             record, update_zip = build(store, project_id, 2)

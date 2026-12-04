@@ -234,7 +234,7 @@ def android_acceptance(serial: str, config: SandboxConfig) -> None:
             store = TaskStore(home / "tasks")
             console = A2["Console"]
             codes = []
-            phone.launch()
+            phone.launch(developer_mode=True)
             with console(home, "127.0.0.1", task_store=store.root) as receiver:
                 port = receiver.address[1]
                 candidate_reverse = f"tcp:{port}"

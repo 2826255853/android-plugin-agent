@@ -50,6 +50,7 @@ import org.json.JSONObject
 
 @Composable
 internal fun DesktopCandidatePanel(session: DesktopConversationSession, canConnect: Boolean, onDismiss: () -> Unit) {
+    val developerMode = LocalDeveloperMode.current
     val maxHeight = (LocalConfiguration.current.screenHeightDp * 0.60f).dp
     val listState = rememberLazyListState()
     var reviewKey by rememberSaveable { mutableStateOf<String?>(null) }
@@ -65,7 +66,8 @@ internal fun DesktopCandidatePanel(session: DesktopConversationSession, canConne
     val review = session.candidates.firstOrNull { it.key == reviewKey && it.state == "verified" }
     if (project != null && review != null) {
         val endpoint = session.link?.endpoint?.takeIf { it.fingerprint == review.fingerprint }
-        DesktopCandidateReview(project, review, endpoint?.address, maxHeight, session.candidateNotice,
+        DesktopCandidateReview(project, review, endpoint?.address, maxHeight,
+            session.candidateNotice?.let { candidateFailureText(it, developerMode) },
             importing = session.importingCandidate == review.key, canImport = canConnect && !session.busy,
             onImport = { session.importCandidate(review) },
             onReturn = { reviewKey = null }, onCancel = {
@@ -76,12 +78,12 @@ internal fun DesktopCandidatePanel(session: DesktopConversationSession, canConne
     }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("项目候选包") },
+        title = { Text(if (developerMode) "项目候选包" else "项目插件包") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                session.candidateNotice?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                session.candidateNotice?.let { Text(candidateFailureText(it, developerMode), color = MaterialTheme.colorScheme.error) }
                 if (!canConnect) Text("请连接此项目关联的电脑。")
-                if (session.candidates.isEmpty()) Text(if (session.busy) "正在读取候选包…" else "此项目暂无候选包。")
+                if (session.candidates.isEmpty()) Text(if (session.busy) "正在加载插件包…" else "此项目暂无插件包。")
                 LazyColumn(Modifier.heightIn(max = maxHeight), state = listState,
                     verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     items(session.candidates, key = { it.key }) { item ->
@@ -89,8 +91,8 @@ internal fun DesktopCandidatePanel(session: DesktopConversationSession, canConne
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text("${item.receipt.getString("pluginName")} · ${item.receipt.getString("pluginVersion")}",
                                 style = MaterialTheme.typography.titleMedium)
-                            Text("来源电脑 ${endpoint?.address ?: item.fingerprint}", style = MaterialTheme.typography.bodySmall)
-                            if (endpoint != null) {
+                            endpoint?.let { Text("来源电脑 ${it.address}", style = MaterialTheme.typography.bodySmall) }
+                            if (developerMode) {
                                 Text("证书指纹 ${item.fingerprint}", style = MaterialTheme.typography.bodySmall)
                             }
                             val status = when (item.state) {
@@ -109,21 +111,29 @@ internal fun DesktopCandidatePanel(session: DesktopConversationSession, canConne
                             }
                             Text(status)
                             if (item.hasImportResult) {
-                                item.importError?.let { Text(pluginImportError(it), color = MaterialTheme.colorScheme.error) }
+                                item.importError?.let { Text(pluginImportError(it, developerMode), color = MaterialTheme.colorScheme.error) }
                                 TextButton(onClick = { resultKey = item.key }) { Text("查看安装结果") }
                             } else {
                                 item.rejectionReason?.let { reason ->
-                                    Text(candidateRejectionText(reason), color = MaterialTheme.colorScheme.error)
+                                    Text(candidateRejectionText(reason, developerMode), color = MaterialTheme.colorScheme.error)
                                 }
                             }
                             if (item.pending) {
-                                Text("已暂存 ${item.offset} / ${item.size} 字节", style = MaterialTheme.typography.bodySmall)
+                                if (developerMode) {
+                                    Text("已暂存 ${item.offset} / ${item.size} 字节", style = MaterialTheme.typography.bodySmall)
+                                } else if (item.state in setOf("offered", "interrupted", "downloading") &&
+                                    (item.offset > 0 || item.key == session.downloadingCandidate)
+                                ) {
+                                    Text("下载进度 ${item.offset * 100 / item.size}%", style = MaterialTheme.typography.bodySmall)
+                                }
                                 when (item.state) {
                                     "transferred" -> Button(enabled = !session.busy, onClick = {
                                         reviewKey = item.key
                                         session.verifyCandidate(item)
-                                    }) { Text("校验并审阅") }
-                                    "verified" -> Button(onClick = { reviewKey = item.key }) { Text("审阅候选包") }
+                                    }) { Text(if (developerMode) "校验并审阅" else "检查并查看") }
+                                    "verified" -> Button(onClick = { reviewKey = item.key }) {
+                                        Text(if (developerMode) "审阅候选包" else "查看插件包")
+                                    }
                                 }
                                 if (item.state != "verified") {
                                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -143,7 +153,9 @@ internal fun DesktopCandidatePanel(session: DesktopConversationSession, canConne
             }
         },
         confirmButton = {
-            TextButton(enabled = canConnect && !session.busy, onClick = session::refreshCandidates) { Text("刷新候选包") }
+            TextButton(enabled = canConnect && !session.busy, onClick = session::refreshCandidates) {
+                Text(if (developerMode) "刷新候选包" else "刷新列表")
+            }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("返回会话") } },
     )
@@ -162,11 +174,12 @@ private fun DesktopCandidateReview(
     onReturn: () -> Unit,
     onCancel: () -> Unit,
 ) {
+    val developerMode = LocalDeveloperMode.current
     val capabilities = requireNotNull(item.capabilities)
     val receipt = item.receipt
     AlertDialog(
         onDismissRequest = { if (!importing) onReturn() },
-        title = { Text("审阅候选包") },
+        title = { Text(if (developerMode) "审阅候选包" else "查看插件包") },
         text = {
             Column(
                 Modifier.heightIn(max = maxHeight).verticalScroll(rememberScrollState()),
@@ -174,22 +187,20 @@ private fun DesktopCandidateReview(
             ) {
                 Text("项目 ${project.name}")
                 sourceAddress?.let { Text("来源电脑 $it") }
-                Text("证书指纹 ${item.fingerprint}", style = MaterialTheme.typography.bodySmall)
+                if (developerMode) Text("证书指纹 ${item.fingerprint}", style = MaterialTheme.typography.bodySmall)
                 Text("${receipt.getString("pluginName")} · ${receipt.getString("pluginVersion")}",
                     style = MaterialTheme.typography.titleMedium)
-                Text("包大小与 SHA-256 校验通过")
-                SelectionContainer {
-                    Text(receipt.getString("packageSha256"), style = MaterialTheme.typography.bodySmall)
+                Text(if (developerMode) "包大小与 SHA-256 校验通过" else "插件包检查通过")
+                if (developerMode) {
+                    SelectionContainer {
+                        Text(receipt.getString("packageSha256"), style = MaterialTheme.typography.bodySmall)
+                    }
                 }
-                Text("清单所需能力")
+                Text(if (developerMode) "清单所需能力" else "插件所需权限")
                 if (capabilities.isEmpty()) Text("无")
                 for (capability in capabilities) {
-                    Text(when (capability) {
-                        "data.read" -> "读取插件数据 (data.read)"
-                        "data.write" -> "写入插件数据 (data.write)"
-                        "ui.toast" -> "显示提示 (ui.toast)"
-                        else -> capability
-                    })
+                    val label = capabilityLabel(capability)
+                    Text(if (developerMode && label != capability) "$label ($capability)" else label)
                 }
                 notice?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             }
@@ -206,6 +217,7 @@ private val DesktopCandidate.hasImportResult: Boolean
 
 @Composable
 private fun DesktopCandidateResult(item: DesktopCandidate, maxHeight: Dp, onDismiss: () -> Unit) {
+    val developerMode = LocalDeveloperMode.current
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(if (item.state == "imported") "安装成功" else "安装失败") },
@@ -215,42 +227,58 @@ private fun DesktopCandidateResult(item: DesktopCandidate, maxHeight: Dp, onDism
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text("${item.receipt.getString("pluginName")} · ${item.receipt.getString("pluginVersion")}")
-                SelectionContainer { Text("交付 ID ${item.id}") }
-                SelectionContainer { Text("包 SHA-256 ${item.deliveryInstall.packageSha256}") }
-                item.importError?.let { Text(pluginImportError(it), color = MaterialTheme.colorScheme.error) }
+                if (developerMode) {
+                    SelectionContainer { Text("交付 ID ${item.id}") }
+                    SelectionContainer { Text("包 SHA-256 ${item.deliveryInstall.packageSha256}") }
+                }
+                item.importError?.let { Text(pluginImportError(it, developerMode), color = MaterialTheme.colorScheme.error) }
                 if (item.state == "imported") Text("可在「我的插件」中打开已安装的插件。")
             }
         },
-        confirmButton = { TextButton(onClick = onDismiss) { Text("返回候选包") } },
+        confirmButton = { TextButton(onClick = onDismiss) { Text(if (developerMode) "返回候选包" else "返回列表") } },
     )
 }
 
-private fun candidateRejectionText(reason: String) = when (reason) {
-    "package_hash_mismatch" -> "ZIP 大小或 SHA-256 与交付回执不一致。"
-    "plugin_identity_mismatch" -> "插件清单摘要、身份、版本或 API 范围与交付回执不一致。"
-    "incompatible_host_api" -> "插件要求的宿主 API 版本不兼容（当前 ${LocalPluginStore.HOST_API}）。"
-    else -> "ZIP 未通过宿主的插件包检查。"
+private fun candidateRejectionText(reason: String, developerMode: Boolean) = when (reason) {
+    "package_hash_mismatch" -> if (developerMode) "ZIP 大小或 SHA-256 与交付回执不一致。"
+        else "下载的插件包与电脑提供的版本不一致，请重新下载。"
+    "plugin_identity_mismatch" -> if (developerMode) "插件清单摘要、身份、版本或 API 范围与交付回执不一致。"
+        else "插件信息与电脑提供的不一致。"
+    "incompatible_host_api" -> if (developerMode) "插件要求的宿主 API 版本不兼容（当前 ${LocalPluginStore.HOST_API}）。"
+        else "此插件与当前应用版本不兼容。"
+    else -> if (developerMode) "ZIP 未通过宿主的插件包检查。" else "此插件包无法安装。"
+}
+
+private fun capabilityLabel(capability: String) = when (capability) {
+    "data.read" -> "读取插件数据"
+    "data.write" -> "写入插件数据"
+    "ui.toast" -> "显示提示"
+    else -> capability
 }
 
 @Composable
 internal fun DesktopDialogueState(event: JSONObject, rejected: Boolean) {
+    val developerMode = LocalDeveloperMode.current
     val type = event.getString("type")
     val state = when (type) {
         "desktop.status" -> when (event.getString("state")) {
-            "queued" -> "规格会话排队中"
-            "running" -> "规格会话处理中"
-            "cancelled" -> if (rejected) "规格已拒绝" else "规格会话已取消"
-            "confirmed" -> "规格已确认"
-            else -> "规格会话已连接"
+            "queued" -> if (developerMode) "规格会话排队中" else "等待电脑处理"
+            "running" -> if (developerMode) "规格会话处理中" else "电脑正在处理"
+            "cancelled" -> when {
+                rejected -> if (developerMode) "规格已拒绝" else "方案已拒绝"
+                else -> if (developerMode) "规格会话已取消" else "已取消本轮对话"
+            }
+            "confirmed" -> if (developerMode) "规格已确认" else "方案已确认"
+            else -> if (developerMode) "规格会话已连接" else "对话已连接"
         }
-        "desktop.question" -> "规格会话等待补充"
-        "desktop.draft" -> "规格草案已收到"
-        "desktop.review" -> "规格等待审阅"
-        else -> "规格会话处理失败"
+        "desktop.question" -> if (developerMode) "规格会话等待补充" else "请补充信息"
+        "desktop.draft" -> if (developerMode) "规格草案已收到" else "已收到方案草稿"
+        "desktop.review" -> if (developerMode) "规格等待审阅" else "方案待确认"
+        else -> if (developerMode) "规格会话处理失败" else "处理失败"
     }
     Text(state, style = MaterialTheme.typography.labelLarge)
     when (type) {
-        "desktop.status" -> if (event.optString("state") == "confirmed") {
+        "desktop.status" -> if (developerMode && event.optString("state") == "confirmed") {
             Text("规格版本 ${event.getInt("specVersion")}")
             Text("审阅摘要 SHA-256 ${event.getString("specSha256")}", style = MaterialTheme.typography.bodySmall)
             Text("保存摘要 SHA-256 ${event.getString("savedSpecSha256")}", style = MaterialTheme.typography.bodySmall)
@@ -265,17 +293,18 @@ internal fun DesktopDialogueState(event: JSONObject, rejected: Boolean) {
                 UnsupportedItems(draft)
             }
         }
-        "desktop.error" -> Text(desktopFailureText(event.getString("code")), style = MaterialTheme.typography.bodySmall)
+        "desktop.error" -> Text(desktopFailureText(event.getString("code"), developerMode), style = MaterialTheme.typography.bodySmall)
     }
 }
 
 @Composable
 internal fun DesktopSpecReview(event: JSONObject, onDismiss: () -> Unit, onDecision: (String) -> Unit) {
+    val developerMode = LocalDeveloperMode.current
     val draft = remember(event) { JSONObject(event.getString("specJson")) }
     val maxHeight = (LocalConfiguration.current.screenHeightDp * 0.68f).dp
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("审阅规格") },
+        title = { Text(if (developerMode) "审阅规格" else "确认插件方案") },
         text = {
             Column(
                 Modifier.fillMaxWidth().heightIn(max = maxHeight).verticalScroll(rememberScrollState()),
@@ -285,16 +314,20 @@ internal fun DesktopSpecReview(event: JSONObject, onDismiss: () -> Unit, onDecis
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(draft.getString("title"), style = MaterialTheme.typography.titleMedium)
                         Text(draft.getString("goal"))
-                        Text("规格版本 ${event.getInt("specVersion")}")
-                        Text("审阅摘要 SHA-256 ${event.getString("specSha256")}")
+                        if (developerMode) {
+                            Text("规格版本 ${event.getInt("specVersion")}")
+                            Text("审阅摘要 SHA-256 ${event.getString("specSha256")}")
+                        }
                         Text("页面与用途", style = MaterialTheme.typography.labelLarge)
                         draft.getJSONArray("pages").let { pages ->
                             for (index in 0 until pages.length()) {
                                 val page = pages.getJSONObject(index)
-                                Text("${page.getString("name")} · ${page.getString("id")}\n${page.getString("purpose")}")
+                                val name = page.getString("name")
+                                val heading = if (developerMode) "$name · ${page.getString("id")}" else name
+                                Text("$heading\n${page.getString("purpose")}")
                             }
                         }
-                        Text("数据集合与字段", style = MaterialTheme.typography.labelLarge)
+                        Text(if (developerMode) "数据集合与字段" else "记录的信息", style = MaterialTheme.typography.labelLarge)
                         Text(if (draft.getBoolean("storesData")) "保存数据" else "不保存数据")
                         draft.getJSONArray("collections").let { collections ->
                             for (index in 0 until collections.length()) {
@@ -304,46 +337,65 @@ internal fun DesktopSpecReview(event: JSONObject, onDismiss: () -> Unit, onDecis
                                 for (fieldIndex in 0 until fields.length()) {
                                     val field = fields.getJSONObject(fieldIndex)
                                     val limits = listOf("maxLength", "minimum", "maximum")
-                                        .filter(field::has).joinToString(", ") { key -> "$key ${field.get(key)}" }
+                                        .filter(field::has).joinToString("，") { key ->
+                                            val label = if (developerMode) key else when (key) {
+                                                "maxLength" -> "最多字符数"
+                                                "minimum" -> "最小值"
+                                                else -> "最大值"
+                                            }
+                                            "$label ${field.get(key)}"
+                                        }
                                     val required = if (field.getBoolean("required")) "必填" else "选填"
-                                    Text("${field.getString("id")} · ${field.getString("type")} · $required" +
+                                    val type = field.getString("type")
+                                    val label = if (developerMode) type else when (type) {
+                                        "string" -> "文本"
+                                        "integer" -> "整数"
+                                        "number" -> "数字"
+                                        "boolean" -> "是或否"
+                                        else -> type
+                                    }
+                                    Text("${field.getString("id")} · $label · $required" +
                                         if (limits.isEmpty()) "" else " · $limits")
                                 }
                             }
-                            if (collections.length() == 0) Text("未声明数据集合")
                         }
                         Text("操作流程", style = MaterialTheme.typography.labelLarge)
                         draft.getJSONArray("workflows").let { workflows ->
                             for (index in 0 until workflows.length()) {
                                 val workflow = workflows.getJSONObject(index)
-                                Text("${workflow.getString("id")} · ${workflow.getString("trigger")}")
+                                val trigger = workflow.getString("trigger")
+                                Text(if (developerMode) "${workflow.getString("id")} · $trigger" else trigger)
                                 val steps = workflow.getJSONArray("steps")
                                 for (stepIndex in 0 until steps.length()) Text("${stepIndex + 1}. ${steps.getString(stepIndex)}")
                             }
-                            if (workflows.length() == 0) Text("未声明操作流程")
+                            if (workflows.length() == 0) Text(if (developerMode) "未声明操作流程" else "暂无操作步骤")
                         }
                         Text("权限及理由", style = MaterialTheme.typography.labelLarge)
                         draft.getJSONArray("permissions").let { permissions ->
                             for (index in 0 until permissions.length()) {
                                 val permission = permissions.getJSONObject(index)
-                                Text("${permission.getString("capability")} · ${permission.getString("justification")}")
+                                val capability = permission.getString("capability")
+                                val label = if (developerMode) capability else capabilityLabel(capability)
+                                Text("$label · ${permission.getString("justification")}")
                             }
-                            if (permissions.length() == 0) Text("未请求宿主能力")
+                            if (permissions.length() == 0) Text(if (developerMode) "未请求宿主能力" else "无需额外权限")
                         }
                         UnsupportedItems(draft)
-                        Text("验收条件", style = MaterialTheme.typography.labelLarge)
+                        Text(if (developerMode) "验收条件" else "预期效果", style = MaterialTheme.typography.labelLarge)
                         draft.getJSONArray("acceptanceCriteria").let { criteria ->
                             for (index in 0 until criteria.length()) {
                                 val criterion = criteria.getJSONObject(index)
-                                Text("${criterion.getString("id")} · ${criterion.getString("scenario")}\n${criterion.getString("expected")}")
+                                val scenario = criterion.getString("scenario")
+                                val heading = if (developerMode) "${criterion.getString("id")} · $scenario" else scenario
+                                Text("$heading\n${criterion.getString("expected")}")
                             }
                         }
                     }
                 }
-                Text("确认后，电脑将保存此版规格。")
+                Text(if (developerMode) "确认后，电脑将保存此版规格。" else "确认后，电脑会保存这份方案。")
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(onClick = { onDecision("phone.confirm") }) { Text("确认此规格") }
-                    TextButton(onClick = { onDecision("phone.reject") }) { Text("拒绝此规格") }
+                    Button(onClick = { onDecision("phone.confirm") }) { Text(if (developerMode) "确认此规格" else "确认方案") }
+                    TextButton(onClick = { onDecision("phone.reject") }) { Text(if (developerMode) "拒绝此规格" else "拒绝方案") }
                 }
             }
         },
@@ -368,6 +420,7 @@ private fun UnsupportedItems(draft: JSONObject) {
 
 @Composable
 internal fun DesktopPairingForm(session: DesktopConversationSession, modifier: Modifier = Modifier) {
+    val developerMode = LocalDeveloperMode.current
     val context = LocalContext.current
     val endpoint = session.link?.endpoint
     var address by remember(endpoint) { mutableStateOf(endpoint?.address.orEmpty()) }
@@ -389,16 +442,18 @@ internal fun DesktopPairingForm(session: DesktopConversationSession, modifier: M
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Text("电脑配对", style = MaterialTheme.typography.headlineSmall)
-        Text(connectionText(session))
-        Text("在电脑上启动接收服务，核对地址和证书指纹，再输入电脑显示的配对码。")
+        Text(connectionText(session, developerMode))
+        Text(if (developerMode) "在电脑上启动接收服务，核对地址和证书指纹，再输入电脑显示的配对码。"
+            else "请填写电脑上显示的连接信息和六位配对码。")
         session.device?.let {
-            SelectionContainer { Text("本机设备 ID ${it.id}", style = MaterialTheme.typography.bodySmall) }
+            val label = if (developerMode) "本机设备 ID" else "手机核对编号"
+            SelectionContainer { Text("$label ${it.id}", style = MaterialTheme.typography.bodySmall) }
         }
         OutlinedTextField(
             value = address,
             onValueChange = { if (it.length <= 64) address = it },
             modifier = Modifier.fillMaxWidth(),
-            label = { Text("电脑 HTTPS 地址") },
+            label = { Text(if (developerMode) "电脑 HTTPS 地址" else "电脑连接地址") },
             singleLine = true,
             enabled = !session.busy,
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
@@ -415,7 +470,7 @@ internal fun DesktopPairingForm(session: DesktopConversationSession, modifier: M
             value = fingerprint,
             onValueChange = { if (it.length <= 128) fingerprint = it },
             modifier = Modifier.fillMaxWidth(),
-            label = { Text("证书 SHA-256 指纹") },
+            label = { Text(if (developerMode) "证书 SHA-256 指纹" else "电脑证书指纹") },
             maxLines = 3,
             enabled = !session.busy,
         )
@@ -435,8 +490,9 @@ internal fun DesktopPairingForm(session: DesktopConversationSession, modifier: M
             focus.clearFocus()
             session.pair(address, fingerprint, code)
         }) { Text("申请配对") }
-        if (session.pairing) Text("正在连接，提交后请在电脑上核对设备 ID 并批准。")
-        session.notice?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+        if (session.pairing) Text(if (developerMode) "正在连接，提交后请在电脑上核对设备 ID 并批准。"
+            else "请在电脑上核对手机编号后同意配对。")
+        session.notice?.let { Text(desktopFailureText(it, developerMode), color = MaterialTheme.colorScheme.error) }
     }
 }
 
@@ -456,12 +512,12 @@ private fun pairingCodeInput(context: Context) = EditText(context).apply {
     }
 }
 
-internal fun connectionText(session: DesktopConversationSession): String {
+private fun connectionText(session: DesktopConversationSession, developerMode: Boolean): String {
     val link = session.link ?: return "尚未配对"
     val status = link.blockedReason ?: session.connection
     return when (status) {
         "CONNECTED" -> "上次连接成功 · ${link.endpoint.address}"
         null -> "已配对，等待连接 · ${link.endpoint.address}"
-        else -> desktopFailureText(status)
+        else -> desktopFailureText(status, developerMode)
     }
 }

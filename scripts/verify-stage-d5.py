@@ -122,7 +122,7 @@ def acceptance(phone, home):
     store = D4["TaskStore"](home / "tasks")
     fixture = home / "fixture"
     codes = []
-    phone.launch()
+    phone.launch(developer_mode=True)
     with Console(home, "127.0.0.1", reply_fault=fixture, task_store=store.root) as receiver:
         port = receiver.address[1]
         route = f"tcp:{port}"

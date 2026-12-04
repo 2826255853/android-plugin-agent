@@ -217,7 +217,7 @@ def android_acceptance(serial: str, config: SandboxConfig) -> None:
             record = D2["build"](store, config)
             assert digest(store.export_build(record["taskId"]).read_bytes()) == record["packageSha256"]
             console = A2["Console"]
-            phone.launch()
+            phone.launch(developer_mode=True)
             with console(home, "127.0.0.1", task_store=store.root) as receiver:
                 port = receiver.address[1]
                 route = f"tcp:{port}"

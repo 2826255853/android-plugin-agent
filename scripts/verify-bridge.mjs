@@ -6,6 +6,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { enableDeveloperMode } from './android-developer-mode.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const mode = process.argv[2];
@@ -61,6 +62,7 @@ class Cdp {
 }
 
 let cdp, browser, profile, server, forwardedPort;
+let restoreDeveloperMode;
 const adbPath = process.env.ADB ?? join(process.env.ANDROID_HOME ?? join(process.env.LOCALAPPDATA ?? '', 'Android', 'Sdk'), 'platform-tools', 'adb.exe');
 const adb = (...args) => execFileSync(adbPath, [...(process.env.ANDROID_SERIAL ? ['-s', process.env.ANDROID_SERIAL] : []), ...args], { encoding: 'utf8', windowsHide: true });
 const bridgePath = '/assets/test/bridge/index.html';
@@ -135,6 +137,7 @@ try {
     origin = 'https://appassets.androidplatform.net';
     adb('shell', 'am', 'force-stop', 'com.example.pluginhost');
     adb('shell', 'am', 'start', '-W', '-n', 'com.example.pluginhost/.MainActivity');
+    restoreDeveloperMode = await enableDeveloperMode(adb, tapNative, 'com.example.pluginhost');
     await openDiagnostics();
     const pid = await until(() => adb('shell', 'pidof', 'com.example.pluginhost').trim(), 'host process');
     port = adb('forward', 'tcp:0', `localabstract:webview_devtools_remote_${pid}`).trim();
@@ -269,4 +272,5 @@ try {
   if (profile && resolve(profile).startsWith(resolve(tmpdir()) + sep + 'plugin-bridge-browser-')) {
     await rm(profile, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 }).catch(() => {});
   }
+  await restoreDeveloperMode?.();
 }
