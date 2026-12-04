@@ -10,8 +10,12 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
@@ -22,9 +26,11 @@ internal class DesktopConversationSession private constructor(context: Context) 
     private val candidateStore = DesktopCandidateStore(context, LocalPluginStore.applicationStore(context))
     private val pairingStore = DesktopPairingStore(context)
     private val client = DesktopMessageClient()
+    private val workLock = Mutex()
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
     private var started = false
     private var candidateExpiry: Job? = null
+    private var acknowledgedThrough = emptyMap<String, Int>()
 
     var projects by mutableStateOf<List<DesktopProject>>(emptyList())
         private set
@@ -33,6 +39,8 @@ internal class DesktopConversationSession private constructor(context: Context) 
     var messages by mutableStateOf<List<QueuedMessage>>(emptyList())
         private set
     var dialogueHeads by mutableStateOf<Map<String, JSONObject>>(emptyMap())
+        private set
+    var taskStatuses by mutableStateOf<Map<String, DesktopTaskStatus>>(emptyMap())
         private set
     var rejectedDialogues by mutableStateOf<Set<String>>(emptySet())
         private set
@@ -132,6 +140,9 @@ internal class DesktopConversationSession private constructor(context: Context) 
         messages = io { store.messages(selected.id) }
         dialogueHeads = io { store.dialogueHeads(selected.id) }
         rejectedDialogues = io { store.rejectedDialogues(selected.id) }
+        taskStatuses = emptyMap()
+        acknowledgedThrough = emptyMap()
+        dialogueNotice = null
         candidates = emptyList()
         candidateNotice = null
         project = selected
@@ -142,6 +153,8 @@ internal class DesktopConversationSession private constructor(context: Context) 
         project = null
         messages = emptyList()
         dialogueHeads = emptyMap()
+        taskStatuses = emptyMap()
+        acknowledgedThrough = emptyMap()
         rejectedDialogues = emptySet()
         dialogueNotice = null
         candidates = emptyList()
@@ -156,6 +169,11 @@ internal class DesktopConversationSession private constructor(context: Context) 
         val created = io { store.createProject(title, endpoint.fingerprint, firstMessage) }
         projects = listOf(created) + projects
         messages = emptyList()
+        dialogueHeads = emptyMap()
+        taskStatuses = emptyMap()
+        acknowledgedThrough = emptyMap()
+        rejectedDialogues = emptySet()
+        dialogueNotice = null
         candidates = emptyList()
         candidateNotice = null
         project = created
@@ -187,6 +205,24 @@ internal class DesktopConversationSession private constructor(context: Context) 
     }
 
     fun refreshDialogue() = work { syncDialogue() }
+
+    suspend fun pollDialogue(selected: DesktopProject) {
+        var interval = DIALOGUE_POLL_MS
+        while (project == selected) {
+            workLock.withLock {
+                if (project != selected) return
+                try {
+                    syncDialogue(automatic = true)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    if (project == selected) dialogueNotice = "CONVERSATION_STORAGE"
+                }
+            }
+            interval = if (dialogueNotice == null) DIALOGUE_POLL_MS else (interval * 2).coerceAtMost(30_000L)
+            delay(interval)
+        }
+    }
 
     fun refreshCandidates() = work { syncCandidates() }
 
@@ -438,21 +474,36 @@ internal class DesktopConversationSession private constructor(context: Context) 
         syncDialogue()
     }
 
-    private suspend fun syncDialogue() {
+    private suspend fun syncDialogue(automatic: Boolean = false) {
         val selected = project ?: return
         val identity = device ?: return
         val current = link ?: return
         if (current.endpoint.fingerprint != selected.fingerprint || current.blockedReason != null) return
-        dialogueNotice = null
+        val localHeads = dialogueHeads
+        val acknowledgements = acknowledgedThrough.toMutableMap()
+        val statuses = taskStatuses.toMutableMap()
+        val received = messages.filter { message ->
+            if (message.delivery != Delivery.RECEIVED) return@filter false
+            val head = localHeads[message.id]
+            val settled = when (head?.optString("state")) {
+                "cancelled" -> true
+                "confirmed" -> statuses[message.id]?.active == false
+                else -> head?.optString("type") == "desktop.error"
+            }
+            !automatic || !settled || acknowledgements[message.id] != head?.getInt("sequence")
+        }
+        if (received.isEmpty()) {
+            dialogueNotice = null
+            return
+        }
+        val coroutine = currentCoroutineContext()
         try {
-            val received = messages.filter { it.delivery == Delivery.RECEIVED }
-            val localHeads = dialogueHeads
-            if (received.isEmpty()) return
             val refreshFailure = io {
                 requireNetwork(current.endpoint)
                 val credential = credential()
                 var failureCode: String? = null
                 for (message in received) {
+                    coroutine.ensureActive()
                     try {
                         val pending = store.pendingDialogueSubmission(message.id)
                         if (pending != null) {
@@ -469,21 +520,25 @@ internal class DesktopConversationSession private constructor(context: Context) 
                         }
                         var through = localHeads[message.id]?.getInt("sequence") ?: 0
                         do {
+                            coroutine.ensureActive()
                             val page = client.pullDialogue(current.endpoint, identity, credential, selected.id, message.id, through)
-                            through = store.applyDialoguePage(message, page)
-                        } while (page.getBoolean("hasMore"))
-                        if (through > 0) {
+                            through = store.applyDialoguePage(message, page.events)
+                            page.taskStatus?.let { statuses[message.id] = it }
+                        } while (page.events.getBoolean("hasMore"))
+                        coroutine.ensureActive()
+                        if (through > (acknowledgements[message.id] ?: 0)) {
                             client.acknowledgeDialogue(current.endpoint, identity, credential, selected.id, message.id, through)
+                            acknowledgements[message.id] = through
                         }
                     } catch (failure: DesktopFailure) {
-                        if (failure.code != "SESSION_NOT_FOUND") throw failure
-                        failureCode = failureCode ?: failure.code
+                        if (failure.code !in dialogueCursorErrors) throw failure
+                        if (!automatic || failure.code != "SESSION_NOT_FOUND") failureCode = failureCode ?: failure.code
                     }
                 }
                 failureCode
             }
             connection = "CONNECTED"
-            if (refreshFailure != null && project == selected) dialogueNotice = refreshFailure
+            if (project == selected) dialogueNotice = refreshFailure
         } catch (failure: DesktopFailure) {
             if (failure.pairingLost) blockPairing(current, failure.code)
             if (project == selected) dialogueNotice = failure.code
@@ -491,8 +546,12 @@ internal class DesktopConversationSession private constructor(context: Context) 
             val updated = io { store.dialogueHeads(selected.id) }
             val rejected = io { store.rejectedDialogues(selected.id) }
             if (project == selected) {
-                dialogueHeads = updated
+                dialogueHeads = updated.mapValues { (id, event) ->
+                    localHeads[id]?.takeIf { it.getString("eventId") == event.getString("eventId") } ?: event
+                }
                 rejectedDialogues = rejected
+                acknowledgedThrough = acknowledgements
+                taskStatuses = statuses
             }
         }
     }
@@ -586,7 +645,7 @@ internal class DesktopConversationSession private constructor(context: Context) 
         notice = null
         scope.launch {
             try {
-                action()
+                workLock.withLock { action() }
             } catch (failure: DesktopFailure) {
                 notice = failure.code
             } catch (cancelled: CancellationException) {
@@ -614,6 +673,8 @@ private val DesktopFailure.pairingLost: Boolean
     get() = code in setOf("DEVICE_REVOKED", "AUTH_REQUIRED", "PAIRING_REQUIRED", "PAIRING_EXPIRED")
 
 private val dialogueRefreshErrors = setOf("STALE_EVENT", "EXPIRED_EVENT", "SPEC_MISMATCH", "INVALID_STATE")
+private val dialogueCursorErrors = setOf("SESSION_NOT_FOUND", "INVALID_CURSOR", "CURSOR_EXPIRED")
+private const val DIALOGUE_POLL_MS = 3_000L
 
 internal fun candidateFailureText(code: String, developerMode: Boolean) = when (code) {
     "DELIVERY_EXPIRED" -> "候选包已过期。"

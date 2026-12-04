@@ -71,6 +71,13 @@ internal class DesktopPairing(val link: DesktopLink, val credential: DesktopCred
 
 internal data class DesktopReceipt(val id: String, val receivedAt: String)
 
+internal enum class DesktopTaskStatus(val active: Boolean) {
+    READY(true), GENERATING(true), VALIDATING(true),
+    BUILT(false), FAILED(false), CANCELLED(false), STOPPED(false),
+}
+
+internal data class DesktopDialoguePage(val events: JSONObject, val taskStatus: DesktopTaskStatus?)
+
 internal class DesktopFailure(
     val code: String,
     val retryable: Boolean = false,
@@ -160,16 +167,19 @@ internal class DesktopMessageClient {
         projectId: String,
         sessionId: String,
         after: Int,
-    ): JSONObject {
+    ): DesktopDialoguePage {
         val request = dialogueEnvelope("dialogue.pull", device, projectId, sessionId)
             .put("after", after)
             .put("limit", 20)
-        val response = postDialogue(endpoint, "/v1/dialogue/pull", request, credential)
+        val (response, headers) = postDialogue(endpoint, "/v1/dialogue/pull", request, credential)
         if (response.optString("type") != "dialogue.page" ||
             response.optString("deviceId") != device.id || response.optString("projectId") != projectId ||
             response.optString("sessionId") != sessionId || response.optInt("after", -1) != after
         ) invalidResponse()
-        return response
+        val taskStatus = headers["x-dialogue-task-status"]?.let { status ->
+            DesktopTaskStatus.entries.firstOrNull { it.name.lowercase(Locale.ROOT) == status }
+        }
+        return DesktopDialoguePage(response, taskStatus)
     }
 
     fun acknowledgeDialogue(
@@ -181,7 +191,7 @@ internal class DesktopMessageClient {
         through: Int,
     ) {
         val request = dialogueEnvelope("dialogue.ack", device, projectId, sessionId).put("through", through)
-        val response = postDialogue(endpoint, "/v1/dialogue/ack", request, credential)
+        val (response) = postDialogue(endpoint, "/v1/dialogue/ack", request, credential)
         if (response.optString("type") != "dialogue.ack" ||
             response.optString("deviceId") != device.id || response.optString("projectId") != projectId ||
             response.optString("sessionId") != sessionId || response.optInt("through", -1) < through
@@ -193,7 +203,7 @@ internal class DesktopMessageClient {
         credential: DesktopCredential,
         event: JSONObject,
     ) {
-        val response = postDialogue(endpoint, "/v1/dialogue/submit", event, credential)
+        val (response) = postDialogue(endpoint, "/v1/dialogue/submit", event, credential)
         if (response.optString("type") != "dialogue.accepted" ||
             response.optString("eventId") != event.optString("eventId") ||
             response.optInt("sequence", -1) != event.optInt("sequence")
@@ -322,31 +332,31 @@ internal class DesktopMessageClient {
         path: String,
         request: JSONObject,
         credential: DesktopCredential,
-    ): JSONObject {
+    ): Pair<JSONObject, Map<String, String>> {
         val json = request.toString()
         DialogueProtocol.parse(json)
-        val (status, raw) = try {
-            postRaw(endpoint, path, json, credential.token, credential.id)
+        val wire = try {
+            postWire(endpoint, path, json, credential.token, credential.id)
         } catch (failure: DesktopFailure) {
             if (failure.code != "DESKTOP_INTERRUPTED") throw failure
-            // A pull or acknowledgement can safely be repeated if the response was lost.
-            postRaw(endpoint, path, json, credential.token, credential.id)
+            // Dialogue operations can safely be repeated if the response was lost.
+            postWire(endpoint, path, json, credential.token, credential.id)
         }
         val response = try {
-            DialogueProtocol.parse(raw)
+            DialogueProtocol.parse(wire.json())
         } catch (_: MessageProtocol.ProtocolException) {
             throw DesktopFailure("DESKTOP_RESPONSE", retryable = true)
         }
         if (listOf("deviceId", "projectId", "sessionId").any { response.getString(it) != request.getString(it) }) {
             invalidResponse()
         }
-        if (status in 400..599 && response.optString("type") == "dialogue.error") {
+        if (wire.status in 400..599 && response.optString("type") == "dialogue.error") {
             val code = response.getString("code")
             val retryable = code in setOf("RATE_LIMITED", "INTERNAL_ERROR", "MODEL_TIMEOUT", "MODEL_UNAVAILABLE")
             throw DesktopFailure(code, retryable)
         }
-        if (status != 200 || response.optString("type") == "dialogue.error") invalidResponse()
-        return response
+        if (wire.status != 200 || response.optString("type") == "dialogue.error") invalidResponse()
+        return response to wire.headers
     }
 
     private fun envelope(operation: String, createdAt: String): JSONObject = JSONObject()

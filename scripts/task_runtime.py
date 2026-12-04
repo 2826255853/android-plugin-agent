@@ -19,7 +19,7 @@ import sys
 import tempfile
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
@@ -379,6 +379,17 @@ class TaskStore:
                                                "reservedMicros": project_budget[2]},
                                 repairRounds=task["repair_rounds"], toolCalls=task["tool_calls"],
                                 stopCode=task["stop_code"], events=events, modelCalls=calls, builds=builds)
+
+    def confirmation_status(self, event_id: str, project_id: str, version: int, sha256: str) -> str | None:
+        """Read the current stage of the exact task bound to a phone confirmation."""
+        no_links(self.database)
+        with closing(sqlite3.connect(self.database, timeout=1)) as db:
+            row = db.execute("""SELECT t.status FROM confirmation_tasks c JOIN tasks t ON t.id = c.task_id
+                WHERE c.confirmation_event_id = ? AND c.project_id = ? AND c.spec_version = ? AND c.spec_sha256 = ?""",
+                             (event_id, project_id, version, sha256)).fetchone()
+            if row is not None and row[0] in ACTIVE | TERMINAL | {"ready"}:
+                return row[0]
+            return None
 
     def claim_build(self, task_id: str) -> dict[str, Any]:
         """Claim one coordinator per task/round, including after process restart."""

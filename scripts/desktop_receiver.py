@@ -38,7 +38,7 @@ from openai_model import OpenAIProvider
 from plugin_delivery import (DeliveryError, inspect_candidate, list_candidates, publish_candidate,
                              read_candidate, revoke_candidate)
 from receiver_inbox import Inbox
-from task_runtime import DEFAULT_STORE as DEFAULT_TASK_STORE, TaskStore
+from task_runtime import DEFAULT_STORE as DEFAULT_TASK_STORE, TaskError, TaskStore
 from receiver_storage import ReceiverStorage, StorageError
 from relay_model import RelayProvider
 from spec_workflow import SPEC_DIRECTORY
@@ -348,7 +348,7 @@ class Receiver:
                 status=message["status"], updatedAt=message["received_at"], retryable=False,
             )
 
-    def dialogue_request(self, request: dict, token: str, credential_id: str) -> tuple[int, dict]:
+    def dialogue_request(self, request: dict, token: str, credential_id: str) -> tuple[dict, dict[str, str]]:
         with self.lock:
             device_id = request["deviceId"]
             record = self.devices.get(credential_id)
@@ -364,10 +364,19 @@ class Receiver:
 
             kind = request["type"]
             if kind == "dialogue.pull":
-                return 200, self.dialogue.pull(request)
+                page = self.dialogue.pull(request)
+                headers = {}
+                if not page["hasMore"]:
+                    try:
+                        task_status = self.dialogue.task_status(request)
+                    except (OSError, sqlite3.Error, TaskError):
+                        task_status = None
+                    if task_status is not None:
+                        headers["X-Dialogue-Task-Status"] = task_status
+                return page, headers
             if kind == "dialogue.ack":
-                return 200, self.dialogue.acknowledge(request)
-            return 200, self.dialogue.submit(request)
+                return self.dialogue.acknowledge(request), {}
+            return self.dialogue.submit(request), {}
 
     @staticmethod
     def dialogue_error(request: dict | None, code: str) -> dict:
@@ -607,7 +616,7 @@ class ReceiverHandler(BaseHTTPRequestHandler):
                 kind = request["type"]
                 if kind != dialogue_operation and not (dialogue_operation == "phone." and kind.startswith("phone.")):
                     raise ProtocolError("INVALID_REQUEST")
-                status, payload = receiver.dialogue_request(request, self.bearer_token(), self.credential_id())
+                payload, headers = receiver.dialogue_request(request, self.bearer_token(), self.credential_id())
             except ProtocolError as error:
                 self.dialogue_failure(request, error.code)
                 return
@@ -616,7 +625,7 @@ class ReceiverHandler(BaseHTTPRequestHandler):
             except (OSError, sqlite3.Error):
                 self.dialogue_failure(request, "INTERNAL_ERROR")
                 return
-            self.respond(status, payload)
+            self.respond(200, payload, headers)
             return
         try:
             if operation == "pair.request":
@@ -716,9 +725,9 @@ class ReceiverHandler(BaseHTTPRequestHandler):
         status = HTTP_ERRORS.get(code, 400)
         self.respond(status, self.server.receiver.dialogue_error(request, code))
 
-    def respond(self, status: int, payload: dict) -> None:
+    def respond(self, status: int, payload: dict, headers: dict[str, str] | None = None) -> None:
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        self.respond_body(status, body, "application/json; charset=utf-8")
+        self.respond_body(status, body, "application/json; charset=utf-8", headers)
 
     def respond_body(self, status: int, body: bytes, content_type: str, headers: dict[str, str] | None = None) -> None:
         self.close_connection = True

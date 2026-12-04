@@ -17,6 +17,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 from dialogue_coordinator import DialogueCoordinator
+from dialogue_coordinator import envelope
 from receiver_inbox import Inbox
 from task_runtime import TaskError, TaskStore
 from task_runtime import encoded
@@ -38,6 +39,8 @@ class StageC2Tests(unittest.TestCase):
         event = B6["submit_event"](self.b6.key, self.b6.review)
         with closing(sqlite3.connect(self.b6.path)) as database:
             coordinator = self.coordinator(database, self.tasks)
+            pull = envelope(self.b6.key, "dialogue.pull", after=0, limit=20)
+            self.assertIsNone(coordinator.task_status(pull))
             coordinator.submit(event)
             receipt = self.b6.head(coordinator)
             task_row = self.tasks.database
@@ -51,6 +54,8 @@ class StageC2Tests(unittest.TestCase):
             self.assertEqual(self.b6.key[1], binding[1])
             self.assertEqual(self.b6.review["specVersion"], binding[2])
             self.assertEqual(receipt["savedSpecSha256"], binding[3])
+            self.assertEqual("ready", coordinator.task_status(pull))
+            self.assertIsNone(self.tasks.confirmation_status(event["eventId"], binding[1], binding[2], "0" * 64))
             self.assertEqual(event["eventId"], task_view["confirmationEventId"])
             self.assertEqual("confirmed", saved["status"])
             self.assertEqual(saved, json.loads((self.b6.version).read_text(encoding="utf-8")))

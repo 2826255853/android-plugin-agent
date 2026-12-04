@@ -73,6 +73,9 @@ import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 
@@ -551,6 +554,12 @@ private fun WorkshopThread(
     var showCandidates by rememberSaveable(project.id) { mutableStateOf(false) }
     val canRetry = canConnect && messages.any { it.delivery == Delivery.QUEUED || it.delivery == Delivery.RETRYABLE }
     val hasReceipts = messages.any { it.delivery == Delivery.RECEIVED }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(session, project, lifecycle, canConnect, hasReceipts) {
+        if (canConnect && hasReceipts) {
+            lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) { session.pollDialogue(project) }
+        }
+    }
     val colors = MaterialTheme.colorScheme
     Column(Modifier.widthIn(max = 680.dp).fillMaxSize()) {
         if (!matches) WorkshopNotice("此项目关联另一台电脑，重新连接该电脑后可发送。")
@@ -664,7 +673,7 @@ private fun WorkshopTurn(
                 }
             }
         }
-        if (event != null) {
+        if (event != null || message.delivery == Delivery.RECEIVED) {
             Row(
                 Modifier.fillMaxWidth().padding(end = 14.dp),
                 verticalAlignment = Alignment.Top,
@@ -681,8 +690,15 @@ private fun WorkshopTurn(
                 ) {
                     SelectionContainer {
                         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            DesktopDialogueState(event, message.id in session.rejectedDialogues)
-                            if (message.delivery == Delivery.RECEIVED && event.optString("type") == "desktop.question") {
+                            if (event == null) {
+                                Text("等待电脑更新", style = MaterialTheme.typography.labelLarge)
+                            } else {
+                                DesktopDialogueState(event, message.id in session.rejectedDialogues)
+                                if (event.optString("state") == "confirmed") {
+                                    session.taskStatuses[message.id]?.let { DesktopTaskProgress(it) }
+                                }
+                            }
+                            if (message.delivery == Delivery.RECEIVED && event?.optString("type") == "desktop.question") {
                                 var answer by remember(event.optString("eventId")) { mutableStateOf("") }
                                 OutlinedTextField(
                                     value = answer,
@@ -703,7 +719,7 @@ private fun WorkshopTurn(
                                         onClick = { session.submitDialogue(message, event, "phone.cancel") },
                                     ) { Text("取消本轮") }
                                 }
-                            } else if (message.delivery == Delivery.RECEIVED && event.optString("type") == "desktop.review") {
+                            } else if (message.delivery == Delivery.RECEIVED && event?.optString("type") == "desktop.review") {
                                 var reviewing by remember(event.getString("eventId")) { mutableStateOf(false) }
                                 Button(enabled = !session.busy, onClick = { reviewing = true }) {
                                     Text(if (developerMode) "审阅完整规格" else "查看插件方案")
@@ -739,6 +755,25 @@ private fun WorkshopTurn(
             }
         }
     }
+}
+
+@Composable
+private fun DesktopTaskProgress(status: DesktopTaskStatus) {
+    val label = when (status) {
+        DesktopTaskStatus.READY -> "等待开始制作插件"
+        DesktopTaskStatus.GENERATING -> "正在生成插件"
+        DesktopTaskStatus.VALIDATING -> "正在构建并验证插件"
+        DesktopTaskStatus.BUILT -> "插件构建完成"
+        DesktopTaskStatus.FAILED -> "插件制作失败"
+        DesktopTaskStatus.CANCELLED -> "插件制作已取消"
+        DesktopTaskStatus.STOPPED -> "插件制作已停止"
+    }
+    val colors = MaterialTheme.colorScheme
+    Text(label, color = when (status) {
+        DesktopTaskStatus.FAILED, DesktopTaskStatus.STOPPED -> colors.error
+        DesktopTaskStatus.CANCELLED -> colors.onSurfaceVariant
+        else -> colors.primary
+    }, style = MaterialTheme.typography.bodyMedium)
 }
 
 @Composable

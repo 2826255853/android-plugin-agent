@@ -484,6 +484,19 @@ class DialogueCoordinator:
                 raise ProtocolError("CURSOR_EXPIRED")
             return page
 
+    def task_status(self, request):
+        if self.task_store is None:
+            return None
+        key = scope(request)
+        with self.lock:
+            session = self._session(key)
+            if session["state"] != "confirmed":
+                return None
+            head = self._head(key, session)
+        return self.task_store.confirmation_status(
+            head["inReplyTo"], key[1], head["specVersion"], head["savedSpecSha256"],
+        )
+
     def acknowledge(self, request):
         key = scope(request)
         with self.transaction():
