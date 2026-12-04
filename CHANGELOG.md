@@ -2,6 +2,12 @@
 
 ## 2026-12-04
 
+- **变更：** `scripts/start-desktop-lan.ps1` 增加连接方式菜单，支持 Android 模拟器本机连接和 Android 设备局域网连接；同步电脑联调说明及项目介绍。
+- **原因/影响：** 模拟器模式自动绑定电脑回环地址并提示 `10.0.2.2` 端点，免去手工传入地址参数；局域网模式保留网卡发现和选择。配对码、证书指纹核对及电脑审批流程不变。
+- **验证：** PowerShell AST 语法检查通过；以模拟输入分别验证模拟器本地模式、局域网网卡选择模式及 `-List` 地址列出模式，均传递预期监听地址和默认端口；`git diff --check` 通过。未运行 Android 构建或设备验收，本次仅修改电脑端 PowerShell 启动脚本及说明文档。
+
+## 2026-12-04
+
 - **变更：** 新增电脑接收服务内的自动生成执行器，轮询任务账本中的 `ready` 任务并调用现有 C.5/C.6 管线，完成模型生成、C.4 隔离构建/测试、交互预览及有限修复。执行器沿用接收服务的模型提供方和任务费用边界，缺少 C.4 QEMU/镜像时等待环境就绪。服务关闭时收敛执行线程。控制台、C.2/C.5/C.6 阶段说明同步自动领取行为，C.2 回归增加 ready 任务查询断言。
 - **原因/影响：** 手机确认规格并收到电脑保存回执后，接收服务自动开始生成验证，免去人工启动构建。任务状态、报告和产物继续写入现有任务账本，服务重启会接续仍为 `ready` 的任务；意外中断任务遵循 C.6 恢复流程，模型不确定调用不会自动重发。
 - **验证：** `python -m py_compile scripts/automatic_generation.py scripts/desktop_receiver.py scripts/task_runtime.py scripts/desktop_console.py scripts/verify-stage-c2.py`、`python scripts/verify-stage-c2.py`（4 项）、`python scripts/verify-stage-c5.py`（3 项通过，C.4 VM 集成 1 项跳过）、`python scripts/verify-stage-c6.py`（10 项）、`python scripts/verify-stage-c7.py`（4 项通过，2 项可选集成跳过）、`android-app/.\\gradlew.bat :app:assembleDebug` 和 `git diff --check` 通过。未运行模拟器、真实模型或 C.4 QEMU/Chromium 集成验证。
