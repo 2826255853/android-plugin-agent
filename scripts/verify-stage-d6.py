@@ -76,7 +76,7 @@ def check_files(phone, receipt, raw, directory=""):
 
 
 def check_notes(phone, receipt, *, add=False):
-    phone.shell("input", "keyevent", "KEYCODE_BACK")
+    phone.launch()
     phone.tap("打开会话菜单")
     phone.tap("我的插件")
     phone.expect(receipt["pluginId"])
