@@ -1,7 +1,7 @@
-"""Stage 2.3 bounded Quick Notes generation and trusted static-data build.
+"""Bounded static plugin generation and trusted package build.
 
 No model, generated program, shell, browser or dependency installer is invoked.
-Only confirmed specifications matching the documented template profile run.
+Confirmed specifications use a legacy sample or the protocol-bounded generic profile.
 """
 
 from __future__ import annotations
@@ -39,6 +39,7 @@ TEMPLATES = {
         "manual-contacts-v1.0.0",
         ROOT / "desktop-spec" / "examples" / "manual-contacts-v1.json",
     ),
+    "generic": (None, "protocol-v1", None),
 }
 STATIC_CHECKS = (
     "confirmed_spec_binding", "manifest_contract", "resource_integrity", "local_resource_references",
@@ -59,11 +60,18 @@ def require(condition: Any, code: str, path: str | None = None, check: str | Non
 
 
 def _template_id(spec: dict[str, Any]) -> str:
-    collections = spec.get("collections")
-    if isinstance(collections, list) and collections and isinstance(collections[0], dict):
-        if collections[0].get("id") == "contacts":
-            return "manual-contacts"
-    return "quick-notes"
+    for template_id in ("quick-notes", "manual-contacts"):
+        try:
+            expected = json.loads(TEMPLATES[template_id][2].read_text(encoding="utf-8"))
+            candidate = copy.deepcopy(spec)
+            candidate.pop("revision", None)
+            for key in ("projectId", "version", "status", "title"):
+                candidate[key] = expected[key]
+            if encoded(candidate) == encoded(expected):
+                return template_id
+        except (OSError, KeyError, TypeError, ValueError):
+            pass
+    return "generic"
 
 
 def _profile(spec: dict[str, Any]) -> str:
@@ -79,29 +87,150 @@ def _profile(spec: dict[str, Any]) -> str:
         raise GenerationError("GENERATOR_TITLE_INVALID", check="manifest_name") from None
     require(1 <= title_length <= 64 and not any(ord(c) < 32 or ord(c) == 127 for c in title),
             "GENERATOR_TITLE_INVALID", check="manifest_name")
-    # The prose in spec v1 has no executable semantics. Explicitly match the
-    # supported workflow instead of silently promising arbitrary functionality.
     template_id = _template_id(spec)
-    expected = json.loads(TEMPLATES[template_id][2].read_text(encoding="utf-8"))
-    candidate = copy.deepcopy(spec)
-    candidate.pop("revision", None)
-    for key in ("projectId", "version", "status", "title"):
-        candidate[key] = expected[key]
-    try:
-        for field in candidate["collections"][0]["fields"]:
-            maximum = field["maxLength"]
-            require(type(maximum) is int and 1 <= maximum <= 65536,
-                    "GENERATOR_UNSUPPORTED_SPEC", check="template_profile")
-            field["maxLength"] = next(f["maxLength"] for f in expected["collections"][0]["fields"] if f["id"] == field["id"])
-    except (KeyError, IndexError, StopIteration, TypeError):
-        raise GenerationError("GENERATOR_UNSUPPORTED_SPEC", check="template_profile") from None
-    require(encoded(candidate) == encoded(expected), "GENERATOR_UNSUPPORTED_SPEC", check="template_profile")
+    require(len(spec["title"]) <= 64, "GENERATOR_TITLE_INVALID", check="manifest_name")
+    if template_id == "generic":
+        collections = spec["collections"]
+        require(spec["storesData"] and len(collections) == 1
+                and 1 <= len(collections[0]["fields"]) <= 16
+                and any(field["required"] for field in collections[0]["fields"]),
+                "GENERATOR_UNSUPPORTED_SPEC", check="protocol_profile")
+        capabilities = {item["capability"] for item in spec["permissions"]}
+        require({"data.read", "data.write"} <= capabilities
+                and capabilities <= {"data.read", "data.write", "ui.toast"}
+                and not spec["unsupportedItems"],
+                "GENERATOR_UNSUPPORTED_SPEC", check="protocol_profile")
+        workflow_text = " ".join(
+            [flow["trigger"] for flow in spec["workflows"]]
+            + [step for flow in spec["workflows"] for step in flow["steps"]]
+        ).lower()
+        require(not any(term in workflow_text for term in ("远程", "网络", "http", "上传", "下载")),
+                "GENERATOR_UNSUPPORTED_SPEC", check="protocol_profile")
     return template_id
 
 
 def generate_files(spec: dict[str, Any]) -> dict[str, bytes]:
-    """Render the fixed append/read profile with escaped name and field limits."""
+    """Render a trusted baseline for the confirmed schema and workflow."""
     template_id = _profile(spec)
+    if template_id == "generic":
+        collection = spec["collections"][0]
+        controls = []
+        for field in collection["fields"]:
+            label = html.escape(field["id"].replace("_", " ").title())
+            required = " required" if field["required"] else ""
+            if field["type"] == "boolean":
+                control = f'<input id="{field["id"]}" type="checkbox"{required}>'
+            else:
+                input_type = "number" if field["type"] in {"integer", "number"} else "text"
+                maximum = f' maxlength="{field["maxLength"]}"' if "maxLength" in field else ""
+                bounds = (f' min="{field["minimum"]}"' if "minimum" in field else "")
+                bounds += (f' max="{field["maximum"]}"' if "maximum" in field else "")
+                step = ' step="1"' if field["type"] == "integer" else ""
+                control = f'<input id="{field["id"]}" type="{input_type}"{step}{maximum}{bounds}{required}>'
+            controls.append(f'<label for="{field["id"]}">{label}</label>{control}')
+        page = f'''<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; object-src 'none">
+<title>{html.escape(spec["title"], quote=True)}</title><link rel="stylesheet" href="app.css"></head><body><main>
+<h1>{html.escape(spec["title"])}</h1><p id="status" role="status">等待宿主数据接口…</p>
+<section id="list-page"><h2>{html.escape(collection["id"].replace("_", " ").title())}</h2>
+<button id="new-record" type="button">新增</button><button id="refresh" type="button">刷新</button><ul id="records"></ul></section>
+<section id="editor-page" hidden><h2>编辑记录</h2><form id="record-form">{"".join(controls)}
+<button type="submit">保存</button><button id="cancel-edit" type="button">取消</button></form></section></main><script src="app.js"></script></body></html>'''
+        script = '''"use strict";
+const PLUGIN_ID = "__PLUGIN_ID__";
+const API_VERSION = "1.0.0";
+const COLLECTION = "__COLLECTION__";
+const FIELD_IDS = __FIELD_IDS__;
+const bridge = globalThis.PluginHostBridge;
+const status = document.querySelector("#status");
+const list = document.querySelector("#records");
+const pending = new Map();
+let sequence = 0;
+function call(capability, params) {
+  if (!bridge || typeof bridge.postMessage !== "function") return Promise.reject(new Error("BRIDGE_UNAVAILABLE"));
+  const id = `plugin_${++sequence}`;
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { pending.delete(id); reject(new Error("BRIDGE_TIMEOUT")); }, 5000);
+    pending.set(id, { resolve, reject, timer });
+    bridge.postMessage(JSON.stringify({ id, apiVersion: API_VERSION, pluginId: PLUGIN_ID, capability, params }));
+  });
+}
+if (bridge) bridge.onmessage = event => {
+  let response;
+  try { response = JSON.parse(event.data); } catch { return; }
+  const request = pending.get(response?.id);
+  if (!request) return;
+  clearTimeout(request.timer);
+  pending.delete(response.id);
+  request.resolve(response);
+};
+function render(records) {
+  list.replaceChildren();
+  for (const item of records) {
+    const row = document.createElement("li");
+    for (const field of FIELD_IDS) {
+      const value = item.data[field];
+      if (value === undefined || value === "") continue;
+      const line = document.createElement("p");
+      line.textContent = `${field}: ${String(value)}`;
+      row.append(line);
+    }
+    list.append(row);
+  }
+}
+async function refresh() {
+  try {
+    const response = await call("data.read", { collection: COLLECTION, limit: 100, after: "0" });
+    if (!response.ok) throw new Error(response.error?.code || "READ_FAILED");
+    render(response.result.records);
+    status.textContent = `已显示 ${list.children.length} 条记录。`;
+  } catch (error) { status.textContent = error.message; }
+}
+document.querySelector("#new-record").addEventListener("click", () => {
+  document.querySelector("#list-page").hidden = true;
+  document.querySelector("#editor-page").hidden = false;
+});
+document.querySelector("#cancel-edit").addEventListener("click", () => {
+  document.querySelector("#editor-page").hidden = true;
+  document.querySelector("#list-page").hidden = false;
+});
+document.querySelector("#refresh").addEventListener("click", refresh);
+document.querySelector("#record-form").addEventListener("submit", async event => {
+  event.preventDefault();
+  const record = {};
+  for (const field of FIELD_IDS) {
+    const input = document.getElementById(field);
+    record[field] = input.type === "checkbox" ? input.checked : input.type === "number" && input.value !== ""
+      ? (input.step === "1" ? Number.parseInt(input.value, 10) : Number(input.value)) : input.value;
+  }
+  try {
+    const response = await call("data.write", { collection: COLLECTION, record });
+    if (!response.ok) throw new Error(response.error?.code || "WRITE_FAILED");
+    event.currentTarget.reset();
+    document.querySelector("#editor-page").hidden = true;
+    document.querySelector("#list-page").hidden = false;
+    await refresh();
+    status.textContent = "记录已保存。";
+  } catch (error) { status.textContent = error.message; }
+});
+if (bridge) refresh();
+'''
+        fields = collection["fields"]
+        css = "body{font-family:sans-serif;margin:0;background:#f4f6f8;color:#17212b}main{max-width:720px;margin:auto;padding:24px}section{padding:16px 0}button,input{font:inherit;padding:8px;margin:4px}li{padding:10px;border-bottom:1px solid #cbd3da}label{display:block;margin-top:12px}"
+        files = {"index.html": page.encode(), "app.js": script.replace(
+            "__PLUGIN_ID__", "org.generated." + spec["projectId"]).replace(
+            "__COLLECTION__", collection["id"]).replace(
+            "__FIELD_IDS__", json.dumps([item["id"] for item in fields])).encode(),
+            "app.css": css.encode()}
+        manifest = {"manifestVersion": 1, "id": "org.generated." + spec["projectId"],
+                    "name": spec["title"], "version": f"{spec['version']}.0.0",
+                    "hostApi": {"min": "1.0.0", "max": "1.0.0"}, "entry": "index.html",
+                    "capabilities": sorted({item["capability"] for item in spec["permissions"]}),
+                    "dataModel": {"version": f"1.{spec['version'] - 1}.0", "collections": copy.deepcopy(spec["collections"])},
+                    "files": [{"path": name, "sha256": digest(content)} for name, content in sorted(files.items())]}
+        files["manifest.json"] = encoded(manifest) + b"\n"
+        return files
     template = TEMPLATES[template_id][0]
     plugin_id = "org.generated." + spec["projectId"]
     limits = {f["id"]: f["maxLength"] for f in spec["collections"][0]["fields"]}
@@ -162,6 +291,18 @@ def run_static_tests(files: dict[str, bytes], spec: dict[str, Any]) -> list[str]
     parser.feed(files["index.html"].decode("utf-8"))
     parser.close()
     template_id = _template_id(spec)
+    if template_id == "generic":
+        required = {"status", "list-page", "editor-page", "new-record", "record-form", "records", "refresh", "cancel-edit"}
+        require(required <= parser.ids.keys() and set(parser.resources) == {"app.js", "app.css"},
+                "STATIC_TEST_FAILED", "index.html", "page_structure")
+        for field in spec["collections"][0]["fields"]:
+            require(field["id"] in parser.ids, "STATIC_TEST_FAILED", "index.html", "field_limits")
+            if "maxLength" in field:
+                require(parser.ids[field["id"]].get("maxlength") == str(field["maxLength"]),
+                        "STATIC_TEST_FAILED", "index.html", "field_limits")
+        require("required" in parser.ids[next(field["id"] for field in spec["collections"][0]["fields"] if field["required"])],
+                "STATIC_TEST_FAILED", "index.html", "form_contract")
+        return list(STATIC_CHECKS)
     required = ({"status", "list-page", "editor-page", "new-note", "note-form", "title", "body", "notes", "refresh", "load-more", "cancel-edit"}
                 if template_id == "quick-notes" else
                 {"status", "list-page", "editor-page", "new-contact", "contact-form", "name", "phone", "email", "contacts", "refresh", "cancel-edit"})
@@ -244,8 +385,27 @@ python3 -c 'from pathlib import Path; assert Path("/input/index.html").is_file()
         with zipfile.ZipFile(io.BytesIO(package)) as archive:
             preview_files = {name: archive.read(name) for name in archive.namelist() if name != "manifest.json"}
         template_id = _template_id(spec)
-        primary_id, primary_value = (("title", "C5 interaction note") if template_id == "quick-notes"
-                                     else ("name", "C5 interaction contact"))
+        if template_id == "generic":
+            primary = next(field for field in spec["collections"][0]["fields"] if field["required"])
+            primary_id = primary["id"]
+            if primary["type"] == "boolean":
+                primary_value = "true"
+            elif primary["type"] in {"integer", "number"}:
+                primary_value = str(primary.get("minimum", 1))
+            else:
+                primary_value = "C5 interaction value"
+            field_fill = (f'document.querySelector("#{primary_id}").checked = true;'
+                          if primary["type"] == "boolean" else
+                          f'document.querySelector("#{primary_id}").value = {json.dumps(primary_value)};')
+            collection_id, list_id, create_id, form_id = spec["collections"][0]["id"], "records", "new-record", "record-form"
+            saved_message, list_message = "记录已保存", "条记录"
+        else:
+            primary_id, primary_value = (("title", "C5 interaction note") if template_id == "quick-notes"
+                                         else ("name", "C5 interaction contact"))
+            collection_id = "notes" if template_id == "quick-notes" else "contacts"
+            list_id, create_id, form_id = collection_id, "new-note" if template_id == "quick-notes" else "new-contact", "note-form" if template_id == "quick-notes" else "contact-form"
+            saved_message, list_message = ("笔记已保存", "笔记已保存") if template_id == "quick-notes" else ("已显示 1 位联系人", "已显示 1 位联系人")
+            field_fill = f'document.querySelector("#{primary_id}").value = {json.dumps(primary_value)};'
         script_tag = b'<script src="app.js"></script>'
         if preview_files.get("index.html", b"").count(script_tag) != 1:
             raise GenerationError("PREVIEW_ENTRY_INVALID", "index.html", "interactive_preview")
@@ -273,27 +433,28 @@ document.addEventListener("DOMContentLoaded", () => setTimeout(() => {{
   output.id = "c5-result";
   output.textContent = "FAIL";
   document.body.append(output);
-  const list = document.querySelector("#{'notes' if template_id == 'quick-notes' else 'contacts'}");
+  const list = document.querySelector("#{list_id}");
   const status = document.querySelector("#status");
   const observer = new MutationObserver(() => {{
     if (saved.length === 1 && list.textContent.includes({json.dumps(primary_value)})
-        && status.textContent.includes({json.dumps('笔记已保存' if template_id == 'quick-notes' else '已显示 1 位联系人')})) {{
+        && status.textContent.includes({json.dumps(list_message)})) {{
       output.textContent = "PASS";
       observer.disconnect();
     }}
   }});
   observer.observe(document.body, {{ childList: true, subtree: true, characterData: true }});
-  document.querySelector("#{'new-note' if template_id == 'quick-notes' else 'new-contact'}").click();
-  document.querySelector("#{primary_id}").value = {json.dumps(primary_value)};
-  {('document.querySelector("#body").value = "C5 interaction body";' if template_id == 'quick-notes' else 'document.querySelector("#phone").value = "5550100"; document.querySelector("#email").value = "c5@example.invalid";')}
-  document.querySelector("#{'note-form' if template_id == 'quick-notes' else 'contact-form'}").requestSubmit();
+  document.querySelector("#{create_id}").click();
+  {field_fill}
+  {('document.querySelector("#body").value = "C5 interaction body";' if template_id == 'quick-notes' else 'document.querySelector("#phone").value = "5550100"; document.querySelector("#email").value = "c5@example.invalid";' if template_id == 'manual-contacts' else '')}
+  document.querySelector("#{form_id}").requestSubmit();
 }}, 50));
 """.encode("utf-8")
         preview_result = run_isolated(self.isolation, "preview", preview_files, scratch=self.scratch)
         results["preview"] = preview_result
         return results
 
-    def run(self, task_id: str, model_context: dict[str, Any] | None = None) -> dict[str, Any]:
+    def run(self, task_id: str, model_context: dict[str, Any] | None = None,
+            generate_initial=None) -> dict[str, Any]:
         stage = "generating"
         claimed = False
         state = self.store.inspect(task_id)
@@ -323,6 +484,13 @@ document.addEventListener("DOMContentLoaded", () => setTimeout(() => {{
                     previous = read["result"]["sha256"] if read["ok"] else None
                     self._unwrap(self.store.tool(task_id, "apply_patch", {
                         "path": name, "expectedSha256": previous, "content": content.decode("utf-8")}))
+                if _template_id(spec) == "generic" and generate_initial is not None:
+                    generated = generate_initial(spec)
+                    if not generated.get("ok"):
+                        raise GenerationError(generated.get("code", "MODEL_INVALID_OUTPUT"),
+                                              path=generated.get("path"), check=generated.get("check", "initial_generation"))
+                    has_c3_revision = any(event["code"] == "PATCH_REVISION_COMMITTED"
+                                          for event in self.store.inspect(task_id)["events"])
             self._unwrap(self.store.transition(task_id, "validating"))
             stage = "manifest"
             # Build from the actual bounded workspace snapshot, including any

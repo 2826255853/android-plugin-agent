@@ -20,7 +20,7 @@ from typing import Any, Callable
 
 import delivery_protocol
 from message_protocol import ProtocolError, UUID
-from plugin_generation import INTERACTION_PASS, TEMPLATE_VERSION, GenerationError, run_static_tests
+from plugin_generation import INTERACTION_PASS, TEMPLATE_VERSION, TEMPLATES, GenerationError, run_static_tests
 from plugin_package import MAX_ZIP_BYTES, PackageError, validate_package
 from task_runtime import DEFAULT_STORE, FILE_BYTES, TASK_ID, TaskError, TaskStore, digest, encoded, no_links
 
@@ -53,7 +53,7 @@ def candidate(store: TaskStore, task_id: str) -> tuple[dict[str, Any], bytes]:
                 and report.get("specSha256") == task["spec_sha256"] == digest(encoded(spec))
                 and report.get("specVersion") == task["spec_version"] == spec["version"]
                 and task["project_id"] == spec["projectId"]
-                and report.get("templateVersion") == TEMPLATE_VERSION,
+                and report.get("templateVersion") in {value[1] for value in TEMPLATES.values()},
                 "BUILD_BINDING_MISMATCH")
         require(report.get("artifact", {}).get("sha256") == digest(payload)
                 and report["artifact"].get("sizeBytes") == len(payload), "PACKAGE_HASH_MISMATCH")

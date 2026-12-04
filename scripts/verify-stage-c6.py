@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import copy
+import io
 import json
 import sys
 import tempfile
 import unittest
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
@@ -100,6 +102,44 @@ class StageC6Tests(unittest.TestCase):
         report = self.run_repair(task_id, MockProvider(), [BUILD_FAILURE, None, None, None])
         self.assertTrue(report["ok"], report)
         self.assertEqual("built", self.store.inspect(task_id)["status"])
+
+    def test_new_confirmed_schema_invokes_model_and_builds_generic_plugin(self):
+        spec = copy.deepcopy(QUICK)
+        spec.update(projectId="daily-expenses", title="日常支出", status="confirmed",
+                    goal="记录支出并按类别查看。")
+        spec["collections"] = [{"id": "expenses", "fields": [
+            {"id": "amount", "type": "number", "required": True, "minimum": 0, "maximum": 100000},
+            {"id": "category", "type": "string", "required": True, "maxLength": 40},
+        ]}]
+        spec["pages"] = [{"id": "expense_list", "name": "支出", "purpose": "查看支出记录。"}]
+        spec["workflows"] = [{"id": "add_expense", "trigger": "记录一笔支出", "steps": ["输入金额和类别", "保存记录"]}]
+        spec["acceptanceCriteria"] = [{"id": "save_expense", "scenario": "保存支出", "expected": "支出出现在列表。"}]
+        task_id = self.store.create(spec, max_cost_micros=100_000)["taskId"]
+
+        class ExpenseFeatureProvider:
+            def invoke(self, request, _stop):
+                payload = json.loads(request.input_text)
+                source = payload["files"]["app.js"]
+                response = {"version": "plugin-development-v1", "patches": [{
+                    "plan": "Add a local expense total helper requested by the workflow.",
+                    "specRef": {"type": "acceptanceCriteria", "id": "save_expense"},
+                    "path": "app.js", "expectedSha256": source["sha256"],
+                    "replacement": source["content"] +
+                    "\nfunction summarizeExpenses(records) { return records.reduce((sum, item) => sum + item.data.amount, 0); }\n",
+                    "expectedChecks": ["resource_integrity"],
+                }]}
+                return ProviderReply(json.dumps(response), Usage(80, 60))
+
+        report = self.run_repair(task_id, ExpenseFeatureProvider(), [None, None, None])
+
+        self.assertTrue(report["ok"], report)
+        self.assertEqual("protocol-v1", report["templateVersion"])
+        self.assertEqual(1, report["modelCalls"])
+        with zipfile.ZipFile(io.BytesIO(self.store.export_build(task_id).read_bytes())) as archive:
+            self.assertIn(b'const COLLECTION = "expenses"', archive.read("app.js"))
+            self.assertIn(b"function summarizeExpenses(records)", archive.read("app.js"))
+            self.assertEqual(["expenses"], [item["id"] for item in
+                             json.loads(archive.read("manifest.json"))["dataModel"]["collections"]])
 
     def test_repeated_failure_stops_after_same_fingerprint(self):
         task_id = self.create_task()

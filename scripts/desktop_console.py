@@ -533,7 +533,8 @@ class DesktopConsole:
         self.notebook.select(self.log_page)
         self.launch_test(f'隔离构建 · {build["projectId"]} · 规格 v{build["specVersion"]}',
                          self.python_command("plugin_generation.py", "--store", str(self.task_store), "run",
-                                             build["taskId"], "--qemu", str(qemu), "--image", str(image)))
+                                             build["taskId"], "--qemu", str(qemu), "--image", str(image),
+                                             "--provider", self.provider.get()))
 
     def model_ledger(self):
         project = self.project.get().strip()

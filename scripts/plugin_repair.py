@@ -8,12 +8,12 @@ import time
 from math import ceil
 from uuid import UUID
 
-from generation_response import GenerationPatchCoordinator, _profile, _template_id
+from generation_response import GenerationPatchCoordinator
 from model_boundary import (
     DEVELOPMENT_PROMPT_VERSION, MAX_INPUT_BYTES, MAX_OUTPUT_TOKENS, RATES, Config,
     ModelBoundary, ModelError, Request,
 )
-from plugin_generation import GenerationPipeline, STATIC_CHECKS, TEMPLATES
+from plugin_generation import GenerationPipeline, STATIC_CHECKS, _profile, _template_id, generate_files
 from task_runtime import TaskError, TaskStore, encoded
 
 
@@ -32,11 +32,21 @@ class RepairCoordinator:
 
     def run(self, task_id: str) -> dict:
         while True:
+            def generate_initial(spec):
+                if _template_id(spec) != "generic":
+                    return {"ok": True}
+                response = self._request_patch(task_id, {
+                    "stage": "generating", "code": "INITIAL_GENERATION", "path": None, "check": None,
+                })
+                if not response["ok"]:
+                    return response
+                return self.patch_coordinator.apply(task_id, response["content"])
+
             report = self.pipeline.run(task_id, model_context={
                 "provider": self.config.provider,
                 "modelVersion": self.config.model,
                 "promptVersion": DEVELOPMENT_PROMPT_VERSION,
-            })
+            }, generate_initial=generate_initial)
             if report.get("ok"):
                 return report
             task = self.store.inspect(task_id)
@@ -94,11 +104,8 @@ class RepairCoordinator:
     def _request_patch(self, task_id: str, failure: dict) -> dict:
         task = self.store.inspect(task_id)
         spec = self.store.tool(task_id, "read_spec", {})["result"]["spec"]
-        template_id = _template_id(spec)
         _profile(spec)
-        template_dir = TEMPLATES[template_id][0]
-        names = sorted(path.name for path in template_dir.iterdir()
-                       if path.is_file() and path.suffix in {".html", ".js", ".css", ".json"})
+        names = sorted(set(generate_files(spec)) - {"manifest.json"})
         files = {}
         for name in names:
             read = self.store.tool(task_id, "read_file", {"path": name})

@@ -9,7 +9,7 @@ from typing import Any
 
 from dialogue_protocol import strict_object
 from model_boundary import MAX_OUTPUT_BYTES
-from plugin_generation import GenerationError, STATIC_CHECKS, TEMPLATES, _profile, _template_id
+from plugin_generation import GenerationError, STATIC_CHECKS, generate_files, _profile
 from task_runtime import FILE_BYTES, TaskError, TaskStore
 
 
@@ -114,11 +114,8 @@ class GenerationPatchCoordinator:
             if not spec_result["ok"]:
                 raise PatchError(spec_result["code"], check="task_guard")
             spec = spec_result["result"]["spec"]
-            template_id = _template_id(spec)
             _profile(spec)
-            template_dir = TEMPLATES[template_id][0]
-            allowed = {path.name for path in template_dir.iterdir()
-                       if path.is_file() and path.suffix in {".html", ".js", ".css"}}
+            allowed = set(generate_files(spec)) - {"manifest.json"}
             patches = validate_response(candidate, spec, allowed)
             for patch in patches:
                 current = self.store.tool(task_id, "read_file", {"path": patch["path"]})
