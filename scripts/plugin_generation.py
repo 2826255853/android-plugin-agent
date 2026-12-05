@@ -198,6 +198,7 @@ document.querySelector("#cancel-edit").addEventListener("click", () => {
 document.querySelector("#refresh").addEventListener("click", refresh);
 document.querySelector("#record-form").addEventListener("submit", async event => {
   event.preventDefault();
+  const form = event.currentTarget;
   const record = {};
   for (const field of FIELD_IDS) {
     const input = document.getElementById(field);
@@ -207,7 +208,7 @@ document.querySelector("#record-form").addEventListener("submit", async event =>
   try {
     const response = await call("data.write", { collection: COLLECTION, record });
     if (!response.ok) throw new Error(response.error?.code || "WRITE_FAILED");
-    event.currentTarget.reset();
+    form.reset();
     document.querySelector("#editor-page").hidden = true;
     document.querySelector("#list-page").hidden = false;
     await refresh();
@@ -398,13 +399,13 @@ python3 -c 'from pathlib import Path; assert Path("/input/index.html").is_file()
                           if primary["type"] == "boolean" else
                           f'document.querySelector("#{primary_id}").value = {json.dumps(primary_value)};')
             collection_id, list_id, create_id, form_id = spec["collections"][0]["id"], "records", "new-record", "record-form"
-            saved_message, list_message = "记录已保存", "条记录"
+            list_message = "条记录"
         else:
             primary_id, primary_value = (("title", "C5 interaction note") if template_id == "quick-notes"
                                          else ("name", "C5 interaction contact"))
             collection_id = "notes" if template_id == "quick-notes" else "contacts"
             list_id, create_id, form_id = collection_id, "new-note" if template_id == "quick-notes" else "new-contact", "note-form" if template_id == "quick-notes" else "contact-form"
-            saved_message, list_message = ("笔记已保存", "笔记已保存") if template_id == "quick-notes" else ("已显示 1 位联系人", "已显示 1 位联系人")
+            list_message = "笔记已保存" if template_id == "quick-notes" else "已显示 1 位联系人"
             field_fill = f'document.querySelector("#{primary_id}").value = {json.dumps(primary_value)};'
         script_tag = b'<script src="app.js"></script>'
         if preview_files.get("index.html", b"").count(script_tag) != 1:
@@ -435,9 +436,11 @@ document.addEventListener("DOMContentLoaded", () => setTimeout(() => {{
   document.body.append(output);
   const list = document.querySelector("#{list_id}");
   const status = document.querySelector("#status");
+  const form = document.querySelector("#{form_id}");
   const observer = new MutationObserver(() => {{
     if (saved.length === 1 && list.textContent.includes({json.dumps(primary_value)})
-        && status.textContent.includes({json.dumps(list_message)})) {{
+        && status.textContent.includes({json.dumps(list_message)})
+        && list.getClientRects().length > 0 && form.getClientRects().length === 0) {{
       output.textContent = "PASS";
       observer.disconnect();
     }}
@@ -446,7 +449,7 @@ document.addEventListener("DOMContentLoaded", () => setTimeout(() => {{
   document.querySelector("#{create_id}").click();
   {field_fill}
   {('document.querySelector("#body").value = "C5 interaction body";' if template_id == 'quick-notes' else 'document.querySelector("#phone").value = "5550100"; document.querySelector("#email").value = "c5@example.invalid";' if template_id == 'manual-contacts' else '')}
-  document.querySelector("#{form_id}").requestSubmit();
+  form.requestSubmit();
 }}, 50));
 """.encode("utf-8")
         preview_result = run_isolated(self.isolation, "preview", preview_files, scratch=self.scratch)

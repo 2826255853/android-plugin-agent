@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 import desktop_receiver
 from automatic_generation import DEFAULT_RUNTIME
-from dialogue_draft import MOCK_NOTES_REQUEST
+from dialogue_draft import MOCK_NOTES_REQUEST, mock_draft
 from task_runtime import TaskStore
 
 
@@ -40,7 +40,14 @@ def verify(phone, acceptance_home):
     def isolated_receiver(*args, **kwargs):
         return create_receiver(*args, spec_store=specs, **kwargs)
 
+    def generic_notes_draft(message):
+        draft = mock_draft(message)
+        if message == MOCK_NOTES_REQUEST:
+            draft["goal"] = "在本机记录标题和正文。"
+        return draft
+
     with (patch.dict(os.environ, LOCALAPPDATA=str(acceptance_home)),
+          patch("model_boundary.mock_draft", generic_notes_draft),
           patch.object(desktop_receiver, "Receiver", isolated_receiver)):
         with desktop_receiver.running_receiver("127.0.0.1", 0, generation_task_store=tasks.root) as server:
             port = server.server_address[1]

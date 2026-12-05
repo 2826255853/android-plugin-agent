@@ -480,6 +480,37 @@ class TaskStore:
             return [row[0] for row in db.execute(
                 "SELECT id FROM tasks WHERE status = 'ready' ORDER BY created_at, id")]
 
+    def retry_build(self, task_id: str) -> dict[str, Any]:
+        """Queue a fresh attempt after an operator fixes a repeated build error."""
+        with self._transaction() as db:
+            task = self._task(db, task_id)
+            need(task["status"] == "stopped" and task["stop_code"] == "REPEATED_ERROR"
+                 and task["reserved_micros"] == 0, "BUILD_RETRY_NOT_ALLOWED")
+            binding = db.execute("SELECT confirmation_event_id FROM confirmation_tasks WHERE task_id = ?",
+                                 (task_id,)).fetchone()
+            need(binding is not None, "BUILD_RETRY_NOT_ALLOWED")
+            build = db.execute("SELECT report_json FROM builds WHERE task_id = ? AND repair_round = ?",
+                               (task_id, task["repair_rounds"])).fetchone()
+            need(build is not None and json.loads(build[0])["stage"] in {"building", "testing"},
+                 "BUILD_RETRY_NOT_ALLOWED")
+            limits = json.loads(task["limits_json"])
+            limits["maxCostMicros"] -= task["spent_micros"]
+            need(limits["maxCostMicros"] > 0, "COST_LIMIT")
+            successor = "task-" + uuid.uuid4().hex
+            now = self.clock()
+            db.execute("""INSERT INTO tasks(id, project_id, spec_version, spec_sha256, spec_json,
+                status, created_at, updated_at, limits_json) VALUES (?, ?, ?, ?, ?, 'ready', ?, ?, ?)""",
+                       (successor, task["project_id"], task["spec_version"], task["spec_sha256"], task["spec_json"],
+                        now, now, encoded(limits).decode("utf-8")))
+            # The target references confirmation_tasks.task_id. Move both links atomically.
+            db.execute("PRAGMA defer_foreign_keys = ON")
+            db.execute("UPDATE confirmation_tasks SET task_id = ? WHERE task_id = ?", (successor, task_id))
+            db.execute("UPDATE automatic_delivery_targets SET task_id = ? WHERE task_id = ?", (successor, task_id))
+            retried = self._task(db, successor)
+            self._event(db, retried, "BUILD_RETRY_QUEUED", previousTaskId=task_id,
+                        confirmationEventId=binding[0])
+            return self._result(retried)
+
     def pending_automatic_deliveries(self, fingerprint: str) -> list[dict[str, Any]]:
         with self._transaction() as db:
             return [dict(row) for row in db.execute("""
@@ -883,7 +914,7 @@ def main() -> int:
     create.add_argument("--max-cost-micros", type=int, required=True)
     create.add_argument("--max-duration-seconds", type=int, default=600)
     create.add_argument("--max-repair-rounds", type=int, default=3)
-    for command in ("show", "cancel", "repair"):
+    for command in ("show", "cancel", "repair", "retry-build"):
         sub.add_parser(command).add_argument("task_id")
     transition = sub.add_parser("transition")
     transition.add_argument("task_id")
@@ -910,6 +941,8 @@ def main() -> int:
                                   max_repair_rounds=args.max_repair_rounds)
         elif args.command == "show":
             result = store.inspect(args.task_id)
+        elif args.command == "retry-build":
+            result = store.retry_build(args.task_id)
         elif args.command == "transition":
             result = store.transition(args.task_id, args.target)
         elif args.command == "tool":

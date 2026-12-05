@@ -134,6 +134,47 @@ class StageC2Tests(unittest.TestCase):
         with sqlite3.connect(self.tasks.database) as tasks_db:
             self.assertEqual(1, tasks_db.execute("SELECT count(*) FROM confirmation_tasks").fetchone()[0])
 
+    def test_retry_build_preserves_confirmation_target_and_failed_attempt(self):
+        event = B6["submit_event"](self.b6.key, self.b6.review)
+        with closing(sqlite3.connect(self.b6.path)) as database:
+            coordinator = self.coordinator(database, self.tasks)
+            coordinator.submit(event, source_fingerprint="a" * 64,
+                               credential_id="6c09ad04-eb4c-4238-901a-d2517ce7ca48")
+            pull = envelope(self.b6.key, "dialogue.pull", after=0, limit=20)
+            task_id, = self.tasks.ready_tasks()
+            with self.assertRaisesRegex(TaskError, "BUILD_RETRY_NOT_ALLOWED"):
+                self.tasks.retry_build(task_id)
+            self.tasks.claim_build(task_id)
+            call_id = self.tasks.reserve_model_call(task_id, 50)["callId"]
+            self.tasks.settle_model_call(task_id, call_id, 25)
+            for _ in range(2):
+                self.tasks.transition(task_id, "validating")
+                self.tasks.record_failure(task_id, "testing", "INTERACTION_TEST_FAILED")
+                spec_hash = self.tasks.inspect(task_id)["specSha256"]
+                self.tasks.save_build(task_id, {"taskId": task_id, "specSha256": spec_hash, "ok": False,
+                                                "deliverable": False, "stage": "testing"})
+                if coordinator.task_status(pull) != "stopped":
+                    self.tasks.begin_repair(task_id)
+            with closing(sqlite3.connect(self.tasks.database)) as tasks_db:
+                target = tasks_db.execute("SELECT * FROM automatic_delivery_targets").fetchone()
+                self.assertEqual(task_id, target[0])
+            retry = self.tasks.retry_build(task_id)["taskId"]
+            self.assertEqual("ready", coordinator.task_status(pull))
+            self.assertEqual([retry], self.tasks.ready_tasks())
+            self.assertEqual(2, len(self.tasks.inspect(task_id)["builds"]))
+            self.assertEqual("stopped", self.tasks.inspect(task_id)["status"])
+            retried = self.tasks.inspect(retry)
+            self.assertEqual(spec_hash, retried["specSha256"])
+            self.assertEqual(self.tasks.inspect(task_id)["limits"]["maxCostMicros"] - 25,
+                             retried["limits"]["maxCostMicros"])
+            self.assertEqual(25, retried["projectBudget"]["spentMicros"])
+            with self.assertRaisesRegex(TaskError, "BUILD_RETRY_NOT_ALLOWED"):
+                self.tasks.retry_build(task_id)
+            with closing(sqlite3.connect(self.tasks.database)) as tasks_db:
+                self.assertEqual((retry, *target[1:]),
+                                 tasks_db.execute("SELECT * FROM automatic_delivery_targets").fetchone())
+                self.assertEqual([], tasks_db.execute("PRAGMA foreign_key_check").fetchall())
+
 
 if __name__ == "__main__":
     result = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(StageC2Tests))

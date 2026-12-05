@@ -119,11 +119,13 @@ class StageC5Tests(unittest.TestCase):
         self.assertEqual("interactive_preview", failed["check"])
         self.assertEqual(payload, self.store.export_build(first).read_bytes())
 
-    def test_quick_notes_and_manual_contacts_in_c4(self):
+    def test_fixed_templates_and_generic_notes_in_c4(self):
         if self.config is None:
             self.skipTest("pass --qemu and --image to run C.4 isolated VM integration")
-        for spec in (QUICK, CONTACTS):
-            with self.subTest(template=spec["collections"][0]["id"]):
+        generic_notes = {**QUICK, "goal": "在本机记录标题和正文。"}
+        generic_notes["version"] = 2
+        for spec in (QUICK, CONTACTS, generic_notes):
+            with self.subTest(template=spec["collections"][0]["id"], version=spec["version"]):
                 task_id = self.create_task(spec)
                 report = GenerationPipeline(self.store, self.config, self.root / "real-runs").run(task_id)
                 self.assertTrue(report["ok"], report)
