@@ -137,14 +137,14 @@ class PendingPair:
 
 class Receiver:
     def __init__(self, storage: ReceiverStorage, fingerprint: str, inbox: Inbox,
-                 *, spec_store: Path = SPEC_DIRECTORY / "projects", model_config=DEFAULT_MODEL_CONFIG, provider=None,
+                 *, spec_store: Path = SPEC_DIRECTORY / "projects", model_config=DEFAULT_MODEL_CONFIG, provider=None, providers=None,
                  task_store: TaskStore | None = None, task_max_cost_micros: int = 1_000_000):
         self.storage = storage
         self.fingerprint = fingerprint
         self.message_store = inbox
         self.database = inbox.database
         self.task_store = task_store
-        self.dialogue = DialogueCoordinator(inbox, provider, config=model_config, spec_store=spec_store,
+        self.dialogue = DialogueCoordinator(inbox, provider, providers=providers, config=model_config, spec_store=spec_store,
                                             task_store=task_store,
                                             task_max_cost_micros=task_max_cost_micros)
         self.devices = storage.load_devices()
@@ -866,6 +866,7 @@ def running_receiver(bind: str, port: int, *, model_provider: str = DEFAULT_MODE
         )) as database, ReceiverServer(
             (bind, port), context,
             Receiver(storage, fingerprint, Inbox(database), model_config=config, provider=provider,
+                     providers=providers,
                      task_store=TaskStore(generation_task_store, project_max_cost_micros=generation_max_cost_micros),
                      task_max_cost_micros=generation_max_cost_micros)
         ) as server:

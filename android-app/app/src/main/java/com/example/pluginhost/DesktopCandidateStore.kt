@@ -82,6 +82,16 @@ internal class DesktopCandidateStore(context: Context, private val plugins: Loca
         rows("project_id = ?", arrayOf(projectId)).map(::recoverImport)
 
     @Synchronized
+    fun deleteProject(projectId: String) {
+        val current = rows("project_id = ?", arrayOf(projectId))
+        current.forEach { remove(packageFile(it)) }
+        transaction { db ->
+            db.delete("candidate_events", "candidate_key IN (SELECT key FROM candidates WHERE project_id = ?)", arrayOf(projectId))
+            db.delete("candidates", "project_id = ?", arrayOf(projectId))
+        }
+    }
+
+    @Synchronized
     fun find(key: String): DesktopCandidate? = rows("key = ?", arrayOf(key)).singleOrNull()
 
     @Synchronized

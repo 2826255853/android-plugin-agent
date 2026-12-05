@@ -58,6 +58,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -86,6 +87,13 @@ internal fun WorkshopChat(onOpenPlugins: () -> Unit, onDeveloperModeChange: (Boo
     var showPairing by rememberSaveable { mutableStateOf(false) }
     var showNewProject by rememberSaveable { mutableStateOf(false) }
     var showSettings by rememberSaveable { mutableStateOf(false) }
+    var deleteProjectTarget by remember { mutableStateOf<DesktopProject?>(null) }
+    var showModelPicker by rememberSaveable { mutableStateOf(false) }
+    val context = LocalContext.current
+    val modelPreferences = remember(context) { context.getSharedPreferences("workshop-model", android.content.Context.MODE_PRIVATE) }
+    var modelProvider by rememberSaveable {
+        mutableStateOf(modelPreferences.getString("provider", "") ?: "")
+    }
     var draft by rememberSaveable { mutableStateOf("") }
     var draftTitle by rememberSaveable { mutableStateOf<String?>(null) }
     val drawer = rememberDrawerState(DrawerValue.Closed)
@@ -146,6 +154,7 @@ internal fun WorkshopChat(onOpenPlugins: () -> Unit, onDeveloperModeChange: (Boo
                     session.openProject(it)
                     scope.launch { drawer.close() }
                 },
+                onDeleteProject = { deleteProjectTarget = it },
             )
         },
     ) {
@@ -227,6 +236,8 @@ internal fun WorkshopChat(onOpenPlugins: () -> Unit, onDeveloperModeChange: (Boo
                         }
                         WorkshopComposer(
                             body = draft,
+                            modelLabel = modelLabel(modelProvider),
+                            onChooseModel = { showModelPicker = true },
                             onBodyChange = {
                                 draft = it
                                 draftTitle = null
@@ -238,7 +249,7 @@ internal fun WorkshopChat(onOpenPlugins: () -> Unit, onDeveloperModeChange: (Boo
                                     openPairing()
                                 } else {
                                     val submitted = draft
-                                    session.createProject(draftTitle ?: projectName(submitted), submitted) {
+                                    session.createProject(draftTitle ?: projectName(submitted), submitted, modelProvider.ifEmpty { null }) {
                                         if (draft == submitted) {
                                             draft = ""
                                             draftTitle = null
@@ -266,6 +277,47 @@ internal fun WorkshopChat(onOpenPlugins: () -> Unit, onDeveloperModeChange: (Boo
     }
     if (showNewProject) {
         NewProjectDialog(session, onDismiss = { showNewProject = false })
+    }
+    deleteProjectTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { if (!session.busy) deleteProjectTarget = null },
+            title = { Text("删除这次对话？") },
+            text = {
+                Text("“${target.name}”及其手机消息、回复、候选包记录和暂存数据将被删除。电脑端已接收的记录和已安装插件会保留。")
+            },
+            confirmButton = {
+                TextButton(enabled = !session.busy, onClick = {
+                    session.deleteProject(target)
+                    deleteProjectTarget = null
+                }) { Text("删除") }
+            },
+            dismissButton = {
+                TextButton(enabled = !session.busy, onClick = { deleteProjectTarget = null }) { Text("取消") }
+            },
+        )
+    }
+    if (showModelPicker) {
+        AlertDialog(
+            onDismissRequest = { showModelPicker = false },
+            title = { Text("选择 AI 模型") },
+            text = {
+                Column {
+                    Text(
+                        "对话由配对电脑调用，需在电脑端配置模型凭据和预算。插件生成任务沿用电脑端生成配置。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    listOf("" to "跟随电脑设置", "openai" to "GPT-4o mini", "kakou" to "GPT-6.1-sol").forEach { (provider, label) ->
+                        TextButton(onClick = {
+                            modelProvider = provider
+                            modelPreferences.edit().putString("provider", provider).apply()
+                            showModelPicker = false
+                        }, modifier = Modifier.fillMaxWidth()) { Text(if (modelProvider == provider) "✓  $label" else label) }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showModelPicker = false }) { Text("关闭") } },
+        )
     }
     if (showSettings) {
         AlertDialog(
@@ -317,6 +369,7 @@ private fun WorkshopHistory(
     onPlugins: () -> Unit,
     onSettings: () -> Unit,
     onProject: (DesktopProject) -> Unit,
+    onDeleteProject: (DesktopProject) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     ModalDrawerSheet(
@@ -360,18 +413,23 @@ private fun WorkshopHistory(
             LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(top = 10.dp)) {
                 items(session.projects, key = { it.id }) { item ->
                     val selected = item.id == session.project?.id
-                    Surface(
-                        onClick = { onProject(item) },
-                        enabled = !session.busy,
-                        modifier = Modifier.fillMaxWidth(),
-                        color = if (selected) colors.primaryContainer else Color.Transparent,
-                        shape = RoundedCornerShape(12.dp),
-                    ) {
-                        Column(Modifier.padding(horizontal = 12.dp, vertical = 12.dp)) {
-                            Text(item.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            if (item.fingerprint != session.link?.endpoint?.fingerprint) {
-                                Text("关联另一台电脑", style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Surface(
+                            onClick = { onProject(item) },
+                            enabled = !session.busy,
+                            modifier = Modifier.weight(1f),
+                            color = if (selected) colors.primaryContainer else Color.Transparent,
+                            shape = RoundedCornerShape(12.dp),
+                        ) {
+                            Column(Modifier.padding(horizontal = 12.dp, vertical = 12.dp)) {
+                                Text(item.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                if (item.fingerprint != session.link?.endpoint?.fingerprint) {
+                                    Text("关联另一台电脑", style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
+                                }
                             }
+                        }
+                        TextButton(enabled = !session.busy, onClick = { onDeleteProject(item) }) {
+                            Text("删除", color = colors.error)
                         }
                     }
                 }
@@ -553,7 +611,14 @@ private fun WorkshopWelcome(onIdea: (WorkshopIdea) -> Unit) {
 }
 
 @Composable
-private fun WorkshopComposer(body: String, onBodyChange: (String) -> Unit, enabled: Boolean, onSend: () -> Unit) {
+private fun WorkshopComposer(
+    body: String,
+    onBodyChange: (String) -> Unit,
+    enabled: Boolean,
+    onSend: () -> Unit,
+    modelLabel: String? = null,
+    onChooseModel: (() -> Unit)? = null,
+) {
     val colors = MaterialTheme.colorScheme
     val style = MaterialTheme.typography.bodyLarge
     Surface(
@@ -563,33 +628,44 @@ private fun WorkshopComposer(body: String, onBodyChange: (String) -> Unit, enabl
         border = BorderStroke(1.dp, colors.outlineVariant),
         shadowElevation = 1.dp,
     ) {
-        Row(
-            Modifier.padding(start = 16.dp, top = 8.dp, end = 8.dp, bottom = 8.dp),
-            verticalAlignment = Alignment.Bottom,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            BasicTextField(
-                value = body,
-                onValueChange = {
-                    if (it.codePointCount(0, it.length) <= MessageProtocol.MAX_BODY_CHARS) onBodyChange(it)
-                },
-                modifier = Modifier.weight(1f).padding(vertical = 13.dp).semantics {
-                    contentDescription = "输入插件需求"
-                },
-                textStyle = style.copy(color = colors.onSurface),
-                cursorBrush = SolidColor(colors.primary),
-                maxLines = 4,
-                keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
-                decorationBox = { textField ->
-                    Box {
-                        if (body.isEmpty()) Text("描述你想做的插件…", style = style, color = colors.onSurfaceVariant)
-                        textField()
-                    }
-                },
-            )
-            WorkshopIconButton(WorkshopGlyph.Send, "发送", onSend, enabled = enabled && body.isNotBlank(), filled = true)
+        Column(Modifier.padding(start = 12.dp, top = 6.dp, end = 8.dp, bottom = 8.dp)) {
+            if (modelLabel != null && onChooseModel != null) {
+                TextButton(onClick = onChooseModel) { Text("✦  $modelLabel  ▾") }
+            }
+            Row(
+                Modifier.padding(start = 4.dp, top = 2.dp),
+                verticalAlignment = Alignment.Bottom,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                BasicTextField(
+                    value = body,
+                    onValueChange = {
+                        if (it.codePointCount(0, it.length) <= MessageProtocol.MAX_BODY_CHARS) onBodyChange(it)
+                    },
+                    modifier = Modifier.weight(1f).padding(vertical = 13.dp).semantics {
+                        contentDescription = "输入插件需求"
+                    },
+                    textStyle = style.copy(color = colors.onSurface),
+                    cursorBrush = SolidColor(colors.primary),
+                    maxLines = 4,
+                    keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
+                    decorationBox = { textField ->
+                        Box {
+                            if (body.isEmpty()) Text("描述你想做的插件…", style = style, color = colors.onSurfaceVariant)
+                            textField()
+                        }
+                    },
+                )
+                WorkshopIconButton(WorkshopGlyph.Send, "发送", onSend, enabled = enabled && body.isNotBlank(), filled = true)
+            }
         }
     }
+}
+
+private fun modelLabel(provider: String): String = when (provider) {
+    "openai" -> "GPT-4o mini"
+    "kakou" -> "GPT-6.1-sol"
+    else -> "跟随电脑设置"
 }
 
 @Composable
@@ -658,7 +734,10 @@ private fun WorkshopThread(
                 verticalArrangement = Arrangement.spacedBy(18.dp, Alignment.Top),
             ) {
                 items(messages.asReversed(), key = { it.id }) { item ->
-                    WorkshopTurn(session, item, session.dialogueHeads[item.id], session.sendingId == item.id, project.id)
+                    WorkshopTurn(
+                        session, item, session.dialogueHeads[item.id], session.dialogueReplies[item.id].orEmpty(),
+                        session.sendingId == item.id, project.id,
+                    )
                 }
             }
         }
@@ -680,6 +759,7 @@ private fun WorkshopTurn(
     session: DesktopConversationSession,
     message: QueuedMessage,
     event: JSONObject?,
+    replies: List<DesktopDialogueReply>,
     sending: Boolean,
     projectId: String,
 ) {
@@ -744,6 +824,12 @@ private fun WorkshopTurn(
                 ) {
                     SelectionContainer {
                         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            replies.forEach { reply ->
+                                key(reply.eventId) {
+                                    WorkshopAssistantReply(reply.text, latest = reply == replies.last())
+                                    HorizontalDivider(color = colors.outlineVariant)
+                                }
+                            }
                             if (event == null) {
                                 Text("等待电脑更新", style = MaterialTheme.typography.labelLarge)
                             } else {
@@ -807,6 +893,27 @@ private fun WorkshopTurn(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun WorkshopAssistantReply(text: String, latest: Boolean) {
+    var expandedOverride by rememberSaveable { mutableStateOf<Boolean?>(null) }
+    val expanded = expandedOverride ?: latest
+    val colors = MaterialTheme.colorScheme
+    Column(Modifier.fillMaxWidth()) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text("助手回复", Modifier.weight(1f), style = MaterialTheme.typography.labelLarge,
+                color = colors.onSurfaceVariant)
+            TextButton(onClick = { expandedOverride = !expanded }) {
+                Text(if (expanded) "收起回复" else "展开回复")
+                WorkshopIcon(WorkshopGlyph.Chevron, colors.primary, Modifier.padding(start = 4.dp)
+                    .size(15.dp).rotate(if (expanded) -90f else 90f))
+            }
+        }
+        if (expanded) {
+            Text(text, Modifier.padding(bottom = 8.dp), style = MaterialTheme.typography.bodyLarge)
         }
     }
 }

@@ -2,6 +2,28 @@
 
 ## 2026-12-05
 
+- **变更** Android 项目会话显示可折叠的助手回复。电脑在现有对话事件中发送模型的方案说明，沿用澄清问题的回复流程。同步项目介绍、对话契约、阶段说明和 Android 验证记录。
+- **原因/影响** 用户可直接阅读模型的追问与方案说明，并在重新打开项目后查看已接收的回复。每条需求的最新回复默认展开，较早的回复默认收起。审阅及确认继续按规格版本和摘要绑定。
+- **验证** Android `:app:assembleDebug` 和 `:app:lintDebug`、B.1–B.7 桌面回归、C.2、API 37 模拟器对话验收及 `git diff --check` 通过。Lint 为 0 错误、5 项警告。模拟器覆盖折叠、重新展开、方案说明及在线重开项目。离线冷启动补测遇到自动化超时。本轮使用模拟模型，未验证真实模型和真机。
+
+## 2026-12-05
+
+- **变更：**Android 手机会话历史新增逐条删除入口和二次确认，按事务清理本地项目、消息及回复，并移除该项目的候选包记录和暂存文件。更新项目介绍及 Android 验证记录，加入会话删除存储回归。
+- **原因/影响：**用户可从会话菜单移除某次对话。手机端记录和暂存数据清除，电脑已接收记录及已安装插件保留。
+- **验证：**`android-app` 中 `:app:assembleDebug`、`:app:lintDebug` 和 `git diff --check` 通过。API 37 模拟器的 `python scripts/verify-stage15.py --serial emulator-5554` 中，新增删除回归通过；总计 69 项通过、2 项数据库升级夹具失败，旧版本夹具保留 `model_provider` 列导致迁移重复添加。
+
+- **变更** 新增 Windows 脚本 `一键打包APK.bat`，在本机桌面添加「一键打包 APK」快捷方式，并在项目介绍补充使用说明。
+- **原因/影响** 双击即可从当前工作区构建 Android 调试 APK。构建成功后在资源管理器中选中产物，失败时保留命令窗口供查看报错。版本号沿用 Gradle 配置。
+- **验证** `:app:assembleDebug` 通过。实测桌面快捷方式成功选中 `app-debug.apk`。`apksigner verify` 验签通过，`aapt dump badging` 确认版本为 `0.1.0`（`versionCode` 为 `1`）。模拟 Gradle 失败及产物缺失时均正确报错。`git diff --check` 通过。本次验证范围为 Windows 打包入口和 APK 产物，未执行设备安装。
+
+## 2026-12-05
+
+- **变更：**Android 插件工坊首页新增 AI 对话模型选择，可使用电脑默认配置、GPT-4o mini（OpenAI）或 GPT-6.1-sol（卡扣）。新项目消息保存模型提供方，电脑接收端将其用于该对话的规格澄清和审阅；旧消息数据库自动迁移。更新消息协议、JSON Schema、项目介绍和 Android 验证记录。
+- **原因/影响：**用户可像 AI 对话软件一样为新对话选择模型，选择随会话持久化并在电脑端按原有预算规则结算。插件代码生成仍使用电脑端生成服务配置。
+- **验证：**`android-app` 中 `:app:compileDebugKotlin --rerun-tasks` 和 `:app:assembleDebug` 通过；API 37 模拟器显示模型选择入口和三项选项。`python scripts/verify-stage-a2.py`、`python scripts/verify-stage-b3.py`、`python scripts/verify-stage-b5.py`、`python scripts/verify-stage-b8.py`、`python -m compileall -q scripts` 和 `git diff --check` 通过。模拟器未覆盖消息传输和真实模型调用，未验证真机。
+
+## 2026-12-05
+
 - **变更** 手机插件对话由 Agent 决定是否澄清。问题随草案绑定，回答携带上轮原问题。普通会话直接显示问题。卡扣适配器支持有效的 `unrestricted` 凭据，按本地项目预算预留并按已校验费率上界结算。卡扣对话请求超时设为 30 秒。同步项目介绍、B.2/B.4 说明及 Android 验证记录。
 - **原因/影响** 信息足够时可直接审阅方案，只有影响方案的关键信息才需要逐轮追问。取消卡扣额度限制后可继续用原凭据发起受本地预算约束的请求。
 - **验证** Android `:app:assembleDebug`、B.1–B.7 桌面回归、C.2、阶段 2.1 和 `git diff --check` 通过。API 37 模拟器核对了普通会话中的首轮问题与回答、下一轮问题及明确需求直接审阅。真实卡扣无额度凭据成功生成问候语的澄清问题。`python scripts/verify-stage-b8.py --real-kakou` 的明确需求直接进入审阅，两次成功调用均完成用量结算。另两个明确需求样例分别在 15 秒和 30 秒超时。

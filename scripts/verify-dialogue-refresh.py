@@ -62,6 +62,9 @@ def verify(phone, home):
                 reverse = port_mapping
                 phone.shell("am", "start", "-W", "-n", f"{APP}/com.example.pluginhost.MainActivity")
                 phone.expect("插件制作已取消", "规格已确认")
+                phone.launch()
+                phone.open_project(f"{BODY[:24]}…")
+                phone.expect("助手回复", "收起回复", "规格已确认")
             print("PASS cached progress during a disconnect and automatic refresh on resume", flush=True)
     finally:
         if reverse is not None:
@@ -79,11 +82,17 @@ def verify_stages(phone, home, specs, tasks, port, fingerprint):
     for answer in ("Keep weekly notes after restart", "Store notes locally"):
         question = B8["latest"](home, message, "desktop.question", after=sequence)
         phone.expect(question["question"])
+        if sequence == 0:
+            phone.tap("收起回复")
+            nodes = phone.expect("展开回复", "补充信息")
+            assert not any(phone.has_label(node, question["question"]) for node in nodes)
+            phone.tap("展开回复")
+            phone.expect(question["question"], "收起回复")
         phone.fill("补充信息", answer)
         phone.tap("提交回答")
         sequence = question["sequence"]
     review = B8["latest"](home, message, "desktop.review", after=sequence)
-    phone.expect("规格等待审阅")
+    phone.expect("规格等待审阅", review["summary"], "展开回复", "收起回复")
     B8["confirm_on_phone"](phone, home, specs, message, review)
     phone.expect("等待开始制作插件")
     task_id, = tasks.ready_tasks()
@@ -91,7 +100,7 @@ def verify_stages(phone, home, specs, tasks, port, fingerprint):
     phone.expect("正在生成插件")
     assert tasks.transition(task_id, "validating")["ok"]
     phone.expect("正在构建并验证插件")
-    print("PASS automatic questions, review, and task stages", flush=True)
+    print("PASS automatic questions, collapsible replies, review, and task stages", flush=True)
     return task_id
 
 

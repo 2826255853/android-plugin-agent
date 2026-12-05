@@ -32,6 +32,7 @@ class Inbox:
                     body TEXT NOT NULL,
                     body_sha256 TEXT NOT NULL,
                     spec_fields TEXT NOT NULL,
+                    model_provider TEXT,
                     created_at TEXT NOT NULL,
                     received_at TEXT NOT NULL,
                     receipt_id TEXT NOT NULL,
@@ -40,6 +41,9 @@ class Inbox:
                     UNIQUE (device_id, project_id, sequence)
                 )
             """)
+            columns = {row[1] for row in database.execute("PRAGMA table_info(messages)")}
+            if "model_provider" not in columns:
+                database.execute("ALTER TABLE messages ADD COLUMN model_provider TEXT")
 
     def get(self, device_id: str, message_id: str) -> sqlite3.Row | None:
         with self.database_lock:
@@ -55,6 +59,7 @@ class Inbox:
             "spec_fields": json.dumps(
                 {key: request[key] for key in ("specVersion", "confirmation") if key in request}, sort_keys=True
             ),
+            "model_provider": request.get("modelProvider"),
         }
         with self.database_lock, self.database:
             self.database.execute("BEGIN IMMEDIATE")
@@ -75,9 +80,9 @@ class Inbox:
             inserted = self.database.execute("""
                 INSERT INTO messages (
                     device_id, message_id, project_id, sequence, message_type, body, body_sha256,
-                    spec_fields, created_at, received_at, receipt_id, status
+                    spec_fields, model_provider, created_at, received_at, receipt_id, status
                 ) VALUES (:device_id, :message_id, :project_id, :sequence, :message_type, :body, :body_sha256,
-                          :spec_fields, :created_at, :received_at, :receipt_id, 'received')
+                          :spec_fields, :model_provider, :created_at, :received_at, :receipt_id, 'received')
                 RETURNING *
             """, {
                 **content, "device_id": device_id, "message_id": message_id, "created_at": request["createdAt"],
@@ -95,7 +100,7 @@ class Inbox:
     def dialogue_messages(self) -> list[sqlite3.Row]:
         with self.database_lock:
             return self.database.execute("""
-                SELECT device_id, message_id, project_id, message_type, body_sha256
+                SELECT device_id, message_id, project_id, message_type, body_sha256, model_provider
                 FROM messages WHERE message_type = 'user.message' ORDER BY rowid
             """).fetchall()
 

@@ -126,7 +126,7 @@ object MessageProtocol {
     }
 
     private fun messageSend(value: JSONObject) {
-        keys(value, setOf("schemaVersion", "requestId", "createdAt", "operation", "deviceId", "credentialId", "messageId", "projectId", "sequence", "messageType", "body", "bodySha256"), setOf("specVersion", "confirmation"))
+        keys(value, setOf("schemaVersion", "requestId", "createdAt", "operation", "deviceId", "credentialId", "messageId", "projectId", "sequence", "messageType", "body", "bodySha256"), setOf("specVersion", "confirmation", "modelProvider"))
         request(value)
         if (string(value, "operation") != "message.send") fail("INVALID_REQUEST", "operation")
         device(value, "deviceId")
@@ -141,6 +141,7 @@ object MessageProtocol {
         val actual = sha256Hex(body.toByteArray(StandardCharsets.UTF_8))
         if (actual != string(value, "bodySha256")) fail("INVALID_REQUEST", "body-hash")
         if (value.has("specVersion")) integer(value, "specVersion", 1, Int.MAX_VALUE)
+        if (value.has("modelProvider") && string(value, "modelProvider") !in setOf("openai", "kakou")) fail("INVALID_REQUEST", "model-provider")
         if (value.has("confirmation")) {
             val confirmation = value.optJSONObject("confirmation") ?: fail("INVALID_REQUEST", "confirmation-type")
             keys(confirmation, setOf("specVersion", "decision", "confirmedAt"))

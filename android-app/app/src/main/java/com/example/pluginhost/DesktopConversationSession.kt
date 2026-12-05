@@ -40,6 +40,8 @@ internal class DesktopConversationSession private constructor(context: Context) 
         private set
     var dialogueHeads by mutableStateOf<Map<String, JSONObject>>(emptyMap())
         private set
+    var dialogueReplies by mutableStateOf<Map<String, List<DesktopDialogueReply>>>(emptyMap())
+        private set
     var taskStatuses by mutableStateOf<Map<String, DesktopTaskStatus>>(emptyMap())
         private set
     var rejectedDialogues by mutableStateOf<Set<String>>(emptySet())
@@ -144,9 +146,18 @@ internal class DesktopConversationSession private constructor(context: Context) 
         syncCandidates()
     }
 
+    fun deleteProject(selected: DesktopProject) = work {
+        io { candidateStore.deleteProject(selected.id) }
+        io { store.deleteProject(selected.id) }
+        projects = projects.filterNot { it.id == selected.id }
+        pendingCandidates = pendingCandidates.filterKeys { it.id != selected.id }
+        if (project?.id == selected.id) closeProject()
+    }
+
     private suspend fun selectProject(selected: DesktopProject) {
         messages = io { store.messages(selected.id) }
         dialogueHeads = io { store.dialogueHeads(selected.id) }
+        dialogueReplies = io { store.dialogueReplies(selected.id) }
         rejectedDialogues = io { store.rejectedDialogues(selected.id) }
         taskStatuses = emptyMap()
         acknowledgedThrough = emptyMap()
@@ -161,6 +172,7 @@ internal class DesktopConversationSession private constructor(context: Context) 
         project = null
         messages = emptyList()
         dialogueHeads = emptyMap()
+        dialogueReplies = emptyMap()
         taskStatuses = emptyMap()
         acknowledgedThrough = emptyMap()
         rejectedDialogues = emptySet()
@@ -169,15 +181,16 @@ internal class DesktopConversationSession private constructor(context: Context) 
         candidateNotice = null
     }
 
-    fun createProject(name: String, firstMessage: String? = null, onSaved: () -> Unit) = work {
+    fun createProject(name: String, firstMessage: String? = null, modelProvider: String? = null, onSaved: () -> Unit) = work {
         val endpoint = link?.endpoint ?: return@work
         val title = name.trim()
         if (title.isEmpty() || title.length > 64) throw DesktopFailure("PROJECT_NAME")
         firstMessage?.let(::validateBody)
-        val created = io { store.createProject(title, endpoint.fingerprint, firstMessage) }
+        val created = io { store.createProject(title, endpoint.fingerprint, firstMessage, modelProvider) }
         projects = listOf(created) + projects
         messages = emptyList()
         dialogueHeads = emptyMap()
+        dialogueReplies = emptyMap()
         taskStatuses = emptyMap()
         acknowledgedThrough = emptyMap()
         rejectedDialogues = emptySet()
@@ -594,11 +607,16 @@ internal class DesktopConversationSession private constructor(context: Context) 
             if (project == selected) dialogueNotice = failure.code
         } finally {
             val updated = io { store.dialogueHeads(selected.id) }
+            val changed = updated.size != localHeads.size || updated.any { (id, event) ->
+                event.getString("eventId") != localHeads[id]?.getString("eventId")
+            }
+            val replies = if (changed) io { store.dialogueReplies(selected.id) } else null
             val rejected = io { store.rejectedDialogues(selected.id) }
             if (project == selected) {
                 dialogueHeads = updated.mapValues { (id, event) ->
                     localHeads[id]?.takeIf { it.getString("eventId") == event.getString("eventId") } ?: event
                 }
+                if (replies != null) dialogueReplies = replies
                 rejectedDialogues = rejected
                 acknowledgedThrough = acknowledgements
                 taskStatuses = statuses

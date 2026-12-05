@@ -175,6 +175,7 @@
         "messageType": { "enum": ["user.message", "user.answer", "user.confirmation"] },
         "body": { "type": "string", "minLength": 1, "maxLength": 12000 },
         "bodySha256": { "$ref": "#/$defs/sha256" },
+        "modelProvider": { "enum": ["openai", "kakou"] },
         "specVersion": { "type": "integer", "minimum": 1 },
         "confirmation": { "$ref": "#/$defs/confirmation" }
       }

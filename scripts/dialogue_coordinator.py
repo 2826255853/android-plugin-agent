@@ -12,7 +12,7 @@ from uuid import UUID, uuid4
 from dialogue_draft import DRAFT_PROMPT_VERSION, check_draft, draft_input
 from dialogue_protocol import WINDOW, check_submission, check_transition, state_of, strict_object, validate
 from message_protocol import MAX_REQUEST_BYTES, PROJECT_ID, ProtocolError
-from model_boundary import MAX_CLARIFICATIONS, MAX_OUTPUT_TOKENS, MOCK_MODEL, Config, ModelBoundary, ModelError, MockProvider, RATES, Request
+from model_boundary import MAX_CLARIFICATIONS, MAX_OUTPUT_TOKENS, MOCK_MODEL, MODELS, Config, ModelBoundary, ModelError, MockProvider, RATES, Request
 from spec_workflow import SPEC_DIRECTORY, SpecError, load_json, next_version, save_confirmed, spec_json
 
 
@@ -38,7 +38,7 @@ DEFAULT_MODEL_CONFIG = Config("mock", MOCK_MODEL, 25_000_000)
 
 
 class DialogueCoordinator:
-    def __init__(self, inbox, provider=None, *, config=DEFAULT_MODEL_CONFIG, spec_store=SPEC_DIRECTORY / "projects",
+    def __init__(self, inbox, provider=None, *, providers=None, config=DEFAULT_MODEL_CONFIG, spec_store=SPEC_DIRECTORY / "projects",
                  task_store=None, task_max_cost_micros=1_000_000):
         self.database = inbox.database
         self.lock = inbox.database_lock
@@ -47,7 +47,7 @@ class DialogueCoordinator:
         self.call_cancellations = {}
         self.worker = threading.Thread(target=self._work, name="dialogue-coordinator")
         self.config = config
-        self.model = ModelBoundary(self.config, provider if provider is not None else MockProvider())
+        self.providers = providers or {config.provider: provider if provider is not None else MockProvider()}
         self.spec_store = spec_store
         self.task_store = task_store
         self.task_max_cost_micros = task_max_cost_micros
@@ -59,6 +59,7 @@ class DialogueCoordinator:
                 session_id TEXT NOT NULL,
                 message_id TEXT NOT NULL,
                 body_sha256 TEXT NOT NULL,
+                model_provider TEXT,
                 state TEXT NOT NULL,
                 active INTEGER NOT NULL CHECK (active IN (0, 1)),
                 desktop_sequence INTEGER NOT NULL DEFAULT 0,
@@ -122,6 +123,9 @@ class DialogueCoordinator:
                     REFERENCES dialogue_sessions(device_id, project_id, session_id)
             );
         """)
+        session_columns = {row[1] for row in self.database.execute("PRAGMA table_info(dialogue_sessions)")}
+        if "model_provider" not in session_columns:
+            self.database.execute("ALTER TABLE dialogue_sessions ADD COLUMN model_provider TEXT")
         columns = {row[1] for row in self.database.execute("PRAGMA table_info(dialogue_confirmations)")}
         if "delivery_target" not in columns:
             self.database.execute("ALTER TABLE dialogue_confirmations ADD COLUMN delivery_target TEXT")
@@ -202,10 +206,10 @@ class DialogueCoordinator:
         with self.transaction():
             inserted = self.database.execute("""
                 INSERT INTO dialogue_sessions (
-                    device_id, project_id, session_id, message_id, body_sha256, state, active
-                ) VALUES (?, ?, ?, ?, ?, 'connected', 0)
+                    device_id, project_id, session_id, message_id, body_sha256, model_provider, state, active
+                ) VALUES (?, ?, ?, ?, ?, ?, 'connected', 0)
                 ON CONFLICT (device_id, message_id) DO NOTHING
-            """, (*key, message_id, message["body_sha256"]))
+            """, (*key, message_id, message["body_sha256"], message["model_provider"] or self.config.provider))
             if inserted.rowcount:
                 self._publish(key, "desktop.status", state="queued")
                 self._activate_next(device, project)
@@ -271,7 +275,7 @@ class DialogueCoordinator:
     def _claim(self):
         with self.transaction():
             row = self.database.execute("""
-                SELECT s.device_id, s.project_id, s.session_id, m.body
+                SELECT s.device_id, s.project_id, s.session_id, m.body, s.model_provider
                 FROM dialogue_sessions s
                 LEFT JOIN messages m ON m.device_id = s.device_id AND m.message_id = s.message_id
                     AND m.project_id = s.project_id AND m.body_sha256 = s.body_sha256
@@ -326,10 +330,12 @@ class DialogueCoordinator:
             if calls >= MAX_CLARIFICATIONS + 1:
                 self._publish(key, "desktop.error", code="MODEL_ROUND_LIMIT")
                 return key, None
+            model_provider = row["model_provider"] or self.config.provider
+            model_config = Config(model_provider, MODELS[model_provider], self.config.budget_nano_usd)
             request = Request(uuid4(), key[1], UUID(key[2]), request_input,
-                              timeout_seconds=30 if self.config.provider == "kakou" else 15,
+                              timeout_seconds=30 if model_provider == "kakou" else 15,
                               output_tokens=MAX_OUTPUT_TOKENS, prompt_version=DRAFT_PROMPT_VERSION)
-            reserve = RATES[self.config.provider].ceiling(request.output_tokens)
+            reserve = RATES[model_provider].ceiling(request.output_tokens)
             totals = self._project_totals(key[1])
             if totals["charged_nano_usd"] + totals["reserved_nano_usd"] + reserve > self.config.budget_nano_usd:
                 self._publish(key, "desktop.error", code="MODEL_BUDGET_EXHAUSTED")
@@ -339,7 +345,7 @@ class DialogueCoordinator:
                     device_id, project_id, session_id, request_id, provider, model,
                     prompt_version, status, reserved_nano_usd
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, 'calling', ?)
-            """, (*key, str(request.request_id), self.config.provider, self.config.model, request.prompt_version, reserve))
+            """, (*key, str(request.request_id), model_provider, model_config.model, request.prompt_version, reserve))
             self._publish(key, "desktop.status", state="running")
             return key, request
 
@@ -358,7 +364,17 @@ class DialogueCoordinator:
             if self.stopped.is_set() or self._session(key)["state"] == "cancelled":
                 cancellation.set()
         try:
-            result = self.model.call(request, cancellation, pre_reserved=True)
+            with self.lock:
+                provider_name = self.database.execute(
+                    "SELECT provider FROM dialogue_model_calls WHERE request_id = ?", (str(request.request_id),)
+                ).fetchone()[0]
+            provider = self.providers[provider_name]
+            if isinstance(provider, type):
+                provider = provider()
+            result = ModelBoundary(
+                Config(provider_name, MODELS[provider_name], self.config.budget_nano_usd),
+                provider,
+            ).call(request, cancellation, pre_reserved=True)
             candidate, receipt, error = result.candidate, result.receipt, result.receipt.error
         except ModelError as failure:
             error = failure.code
@@ -433,14 +449,20 @@ class DialogueCoordinator:
 
     def _check_draft(self, key, candidate, *, prompt_version=None):
         try:
-            question = None
-            if prompt_version == DRAFT_PROMPT_VERSION:
+            question = reply = None
+            if prompt_version in {"spec-draft-v4", DRAFT_PROMPT_VERSION}:
                 if not isinstance(candidate, dict) or "question" not in candidate:
                     raise SpecError("model must explicitly provide a question or null")
                 candidate = candidate.copy()
                 question = candidate.pop("question")
+                if prompt_version == DRAFT_PROMPT_VERSION:
+                    if "reply" not in candidate:
+                        raise SpecError("model must explicitly provide a review reply or null")
+                    reply = candidate.pop("reply")
+                    if (question is None) == (reply is None):
+                        raise SpecError("model must provide exactly one question or review reply")
             version = next_version(self.spec_store, key[1])
-            return check_draft(candidate, key[1], version, question=question), None
+            return check_draft(candidate, key[1], version, question=question, reply=reply), None
         except SpecError:
             return None, "MODEL_INVALID_OUTPUT"
 
@@ -685,6 +707,7 @@ class DialogueCoordinator:
         if error or "summary" not in checked[1]:
             self._publish(key, "desktop.error", code="SPEC_MISMATCH")
         else:
+            checked[1]["summary"] = review["summary"]
             self._publish_checked(key, checked, None)
 
     def _session(self, key):

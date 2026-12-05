@@ -301,13 +301,11 @@ internal fun DesktopDialogueState(event: JSONObject, rejected: Boolean) {
             Text("审阅摘要 SHA-256 ${event.getString("specSha256")}", style = MaterialTheme.typography.bodySmall)
             Text("保存摘要 SHA-256 ${event.getString("savedSpecSha256")}", style = MaterialTheme.typography.bodySmall)
         }
-        "desktop.question" -> Text(event.getString("question"))
         "desktop.draft", "desktop.review" -> {
             val draft = JSONObject(event.getString("specJson"))
             (draft.opt("title") as? String)?.let { Text(it, style = MaterialTheme.typography.titleMedium) }
             (draft.opt("goal") as? String)?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
             if (type == "desktop.review") {
-                Text(event.getString("summary"))
                 UnsupportedItems(draft)
             }
         }

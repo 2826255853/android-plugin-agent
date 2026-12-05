@@ -11,6 +11,8 @@ import java.util.UUID
 
 internal data class DesktopProject(val id: String, val name: String, val fingerprint: String)
 
+internal data class DesktopDialogueReply(val eventId: String, val text: String)
+
 internal enum class Delivery { QUEUED, RETRYABLE, RECEIVED, REJECTED }
 
 internal data class QueuedMessage(
@@ -22,10 +24,11 @@ internal data class QueuedMessage(
     val delivery: Delivery,
     val detail: String?,
     val receipt: DesktopReceipt?,
+    val modelProvider: String?,
 )
 
 internal class DesktopConversationStore(context: Context, name: String = "desktop-conversations.db") :
-    SQLiteOpenHelper(context, File(context.noBackupFilesDir, name).absolutePath, null, 4) {
+    SQLiteOpenHelper(context, File(context.noBackupFilesDir, name).absolutePath, null, 5) {
 
     override fun onConfigure(db: SQLiteDatabase) {
         db.setForeignKeyConstraintsEnabled(true)
@@ -48,6 +51,7 @@ internal class DesktopConversationStore(context: Context, name: String = "deskto
                 project_id TEXT NOT NULL REFERENCES projects(id),
                 sequence INTEGER NOT NULL CHECK (sequence BETWEEN 1 AND 2147483647),
                 body TEXT NOT NULL,
+                model_provider TEXT,
                 created_at INTEGER NOT NULL,
                 delivery TEXT NOT NULL,
                 detail TEXT,
@@ -66,6 +70,7 @@ internal class DesktopConversationStore(context: Context, name: String = "deskto
         if (oldVersion < 2) createDialogueTable(db)
         if (oldVersion < 3) createDialogueSubmissionsTable(db)
         else if (oldVersion < 4) db.execSQL("ALTER TABLE dialogue_submissions ADD COLUMN accepted_type TEXT")
+        if (oldVersion < 5) db.execSQL("ALTER TABLE messages ADD COLUMN model_provider TEXT")
     }
 
     private fun createDialogueTable(db: SQLiteDatabase) {
@@ -181,7 +186,22 @@ internal class DesktopConversationStore(context: Context, name: String = "deskto
         }
     }
 
-    fun createProject(name: String, fingerprint: String, firstMessage: String? = null): DesktopProject {
+    fun deleteProject(projectId: String) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val sessions = "(SELECT id FROM messages WHERE project_id = ?)"
+            db.delete("dialogue_events", "session_id IN $sessions", arrayOf(projectId))
+            db.delete("dialogue_submissions", "session_id IN $sessions", arrayOf(projectId))
+            db.delete("messages", "project_id = ?", arrayOf(projectId))
+            check(db.delete("projects", "id = ?", arrayOf(projectId)) == 1)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun createProject(name: String, fingerprint: String, firstMessage: String? = null, modelProvider: String? = null): DesktopProject {
         val project = DesktopProject("project-${UUID.randomUUID()}", name, fingerprint)
         val db = writableDatabase
         db.beginTransaction()
@@ -191,7 +211,7 @@ internal class DesktopConversationStore(context: Context, name: String = "deskto
                 put("name", project.name)
                 put("fingerprint", project.fingerprint)
             })
-            firstMessage?.let { insertMessage(db, project.id, 1, it) }
+            firstMessage?.let { insertMessage(db, project.id, 1, it, modelProvider) }
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -213,12 +233,13 @@ internal class DesktopConversationStore(context: Context, name: String = "deskto
         }
     }
 
-    private fun insertMessage(db: SQLiteDatabase, projectId: String, sequence: Long, body: String) {
+    private fun insertMessage(db: SQLiteDatabase, projectId: String, sequence: Long, body: String, modelProvider: String? = null) {
         db.insertOrThrow("messages", null, ContentValues().apply {
             put("id", UUID.randomUUID().toString())
             put("project_id", projectId)
             put("sequence", sequence)
             put("body", body)
+            if (modelProvider != null) put("model_provider", modelProvider)
             put("created_at", System.currentTimeMillis())
             put("delivery", Delivery.QUEUED.name)
         })
@@ -242,6 +263,36 @@ internal class DesktopConversationStore(context: Context, name: String = "deskto
         buildMap {
             while (cursor.moveToNext()) put(cursor.getString(0), DialogueProtocol.parse(cursor.getString(1)))
         }
+    }
+
+    fun dialogueReplies(projectId: String): Map<String, List<DesktopDialogueReply>> = readableDatabase.rawQuery(
+        """
+        SELECT e.session_id, e.payload
+        FROM messages m JOIN dialogue_events e ON e.session_id = m.id
+        WHERE m.project_id = ?
+        ORDER BY e.session_id, e.sequence
+        """.trimIndent(), arrayOf(projectId),
+    ).use { cursor ->
+        val replies = mutableMapOf<String, MutableList<DesktopDialogueReply>>()
+        var previousReview: String? = null
+        var previousSession: String? = null
+        while (cursor.moveToNext()) {
+            val sessionId = cursor.getString(0)
+            val event = JSONObject(cursor.getString(1))
+            val review = event.optString("summary").takeIf { event.getString("type") == "desktop.review" }
+            val text = when (event.getString("type")) {
+                "desktop.question" -> event.getString("question")
+                "desktop.review" -> review.takeUnless { sessionId == previousSession && it == previousReview }
+                else -> null
+            }
+            if (text != null) {
+                replies.getOrPut(sessionId) { mutableListOf() }.add(DesktopDialogueReply(event.getString("eventId"), text))
+            }
+            // Extending a review's validity emits another event for the same reply.
+            previousSession = sessionId
+            previousReview = review
+        }
+        replies
     }
 
     fun applyDialoguePage(message: QueuedMessage, page: JSONObject): Int {
@@ -326,9 +377,10 @@ internal class DesktopConversationStore(context: Context, name: String = "deskto
     private fun Cursor.message() = QueuedMessage(
         getString(0), getString(1), getInt(2), getString(3), getLong(4), Delivery.valueOf(getString(5)), getString(6),
         getString(7)?.let { DesktopReceipt(it, getString(8)) },
+        if (columnCount > 9 && !isNull(9)) getString(9) else null,
     )
 
     private companion object {
-        const val MESSAGE_COLUMNS = "id, project_id, sequence, body, created_at, delivery, detail, receipt_id, received_at"
+        const val MESSAGE_COLUMNS = "id, project_id, sequence, body, created_at, delivery, detail, receipt_id, received_at, model_provider"
     }
 }

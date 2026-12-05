@@ -8,16 +8,17 @@ from spec_workflow import (
 )
 
 
-DRAFT_PROMPT_VERSION = "spec-draft-v4"
+DRAFT_PROMPT_VERSION = "spec-draft-v5"
 HOST_FIELDS = SPEC_METADATA - {"revision"}
 DRAFT_FIELDS = SPEC_SCHEMA["properties"].keys() - SPEC_METADATA
 MODEL_SCHEMA = {
     "type": "object",
     "additionalProperties": False,
-    "required": sorted(DRAFT_FIELDS | {"question"}),
+    "required": sorted(DRAFT_FIELDS | {"question", "reply"}),
     "properties": {
         **{name: SPEC_SCHEMA["properties"][name] for name in DRAFT_FIELDS},
         "question": {"type": ["string", "null"], "minLength": 1, "maxLength": 2000},
+        "reply": {"type": ["string", "null"], "minLength": 1, "maxLength": 2000},
     },
     "$defs": SPEC_SCHEMA["$defs"],
 }
@@ -28,11 +29,14 @@ DRAFT_SYSTEM_PROMPT = (
     "For phone.answer, interpret userInput.text as the reply to userInput.question. "
     "Decide whether the user's intent is clear enough to propose a reviewable draft. If the goal is clear "
     "and you can propose a sensible workflow, fill in routine details such as page layout, field names and "
-    "acceptance criteria for the user to review, and return question as null. Short requests can be clear. "
+    "acceptance criteria for the user to review, and return question as null. In reply, write a short, "
+    "conversational message in the user's language explaining what the proposed plugin will do. For a revision, "
+    "say what changed. Use plain text. Short requests can be clear. "
     "If the goal is unclear or a missing choice or conflict would materially change the plugin, ask one "
     "short, conversational question about the most important decision in the user's language. For a greeting "
     "or vague idea, invite them to describe what they want the plugin to do. Avoid checklists, technical field "
-    "names and questions the user has already answered. Include all fields, leaving only unresolved parts of "
+    "names and questions the user has already answered. Set reply to null when asking a question. "
+    "Include all fields, leaving only unresolved parts of "
     "the draft as an empty goal, empty arrays or null storesData. "
     "For each requested capability outside hostCapabilities, explain the denial and give a practical "
     "alternative in unsupportedItems using the capability ID as request. "
@@ -72,7 +76,7 @@ def mock_draft(message):
     }
 
 
-def check_draft(candidate, project_id, version, *, question=None):
+def check_draft(candidate, project_id, version, *, question=None, reply=None):
     if not isinstance(candidate, dict):
         raise SpecError("draft candidate must be an object")
     spec = {field: value for field, value in candidate.items() if field not in HOST_FIELDS}
@@ -82,6 +86,8 @@ def check_draft(candidate, project_id, version, *, question=None):
     validate_schema(spec)
     if question is not None and (not isinstance(question, str) or not question.strip() or len(question) > 2000):
         raise SpecError("invalid clarification question")
+    if reply is not None and (not isinstance(reply, str) or not reply.strip() or len(reply) > 2000):
+        raise SpecError("invalid review reply")
     validate_spec(spec, require_confirmable=question is None)
     serialized = spec_json(spec)
     fields = {
@@ -91,6 +97,8 @@ def check_draft(candidate, project_id, version, *, question=None):
     }
     if question is not None:
         return fields, {"question": question.strip()}
+    if reply is not None:
+        return fields, {"summary": reply.strip()}
     summary = "电脑已通过规格结构和完整性检查。"
     if spec["unsupportedItems"]:
         summary += f"有 {len(spec['unsupportedItems'])} 项请求超出宿主能力，请审阅原因和替代方案。"

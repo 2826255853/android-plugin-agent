@@ -157,6 +157,7 @@ class StageB6Tests(unittest.TestCase):
             refreshed = self.head(coordinator)
             self.assertNotEqual(refreshed["eventId"], expired["eventId"])
             self.assertEqual(refreshed["specSha256"], expired["specSha256"])
+            self.assertEqual(refreshed["summary"], expired["summary"])
             self.assert_error("STALE_EVENT", coordinator, event)
             self.assertFalse(self.version.exists())
             self.assertFalse(coordinator.submit(submit_event(self.key, refreshed))["duplicate"])

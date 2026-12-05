@@ -60,6 +60,7 @@ class Stage15Instrumentation : Instrumentation() {
             test("dialogue-protocol-fixtures") { verifyDialogueProtocolFixtures(assetText("fixtures/stage-b1.json")) }
             test("candidate-delivery-protocol-fixtures") { verifyDeliveryProtocolFixtures(assetText("stage-d1.json")) }
             test("desktop-conversation-outbox") { verifyDesktopOutbox() }
+            test("desktop-conversation-delete") { verifyDesktopConversationDelete() }
             test("desktop-dialogue-cursor-and-upgrade") { verifyDesktopDialogueCursor() }
             test("desktop-spec-decision-outbox-upgrade") { verifySpecDecisionOutbox() }
             test("desktop-pairing-vault") { verifyDesktopPairingVault() }
@@ -157,6 +158,49 @@ class Stage15Instrumentation : Instrumentation() {
             check(second.sequence == 2 && second.id != first.id)
             store.failed(second.id, DesktopFailure("RATE_LIMITED", retryable = true, retryAfterSeconds = 60), retryable = true)
             check(store.next(fingerprint, includeRetries = true) == null)
+        }
+    }
+
+    private fun verifyDesktopConversationDelete() {
+        val fingerprint = "a".repeat(64)
+        val samples = JSONObject(assetText("fixtures/stage-b1.json")).getJSONObject("samples")
+        DesktopConversationStore(sandbox).use { store ->
+            val deletedProject = store.createProject("Deleted conversation", fingerprint)
+            val retainedProject = store.createProject("Retained conversation", fingerprint)
+            store.enqueue(deletedProject.id, "Fictional requirement to delete")
+            store.enqueue(retainedProject.id, "Fictional requirement to retain")
+            val deletedMessage = store.messages(deletedProject.id).single()
+            val retainedMessage = store.messages(retainedProject.id).single()
+            store.received(deletedMessage.id, DesktopReceipt(UUID.randomUUID().toString(), messageTimestamp()))
+
+            val status = JSONObject(samples.getJSONObject("status").toString())
+                .put("projectId", deletedProject.id)
+                .put("sessionId", deletedMessage.id)
+                .put("messageId", deletedMessage.id)
+            val page = JSONObject(samples.getJSONObject("page").toString())
+                .put("projectId", deletedProject.id)
+                .put("sessionId", deletedMessage.id)
+                .put("after", 0)
+                .put("next", 1)
+                .put("hasMore", false)
+                .put("events", org.json.JSONArray().put(status))
+            check(store.applyDialoguePage(deletedMessage, page) == 1)
+
+            val review = JSONObject(samples.getJSONObject("review").toString())
+                .put("projectId", deletedProject.id)
+                .put("sessionId", deletedMessage.id)
+                .put("messageId", deletedMessage.id)
+            store.queueDialogueSubmission(deletedMessage, "phone.confirm", review, null)
+            check(store.pendingDialogueSubmission(deletedMessage.id) != null)
+
+            store.deleteProject(deletedProject.id)
+
+            check(store.projects() == listOf(retainedProject))
+            check(store.messages(deletedProject.id).isEmpty())
+            check(store.dialogueHeads(deletedProject.id).isEmpty())
+            check(store.pendingDialogueSubmission(deletedMessage.id) == null)
+            check(store.messages(retainedProject.id).single() == retainedMessage)
+            check(store.next(fingerprint, includeRetries = false)?.id == retainedMessage.id)
         }
     }
 

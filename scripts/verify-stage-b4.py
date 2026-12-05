@@ -25,7 +25,8 @@ from spec_workflow import (
 
 PROJECT = "fixture-notes"
 SAMPLE = load_json(SPEC_DIRECTORY / "examples" / "quick-notes-v1.json")
-CANDIDATE = {"question": None, **{key: value for key, value in SAMPLE.items() if key not in SPEC_METADATA}}
+REPLY = "我拟了一份支持离线保存的便签方案。\n\n你可以在列表里找到之前写的便签。"
+CANDIDATE = {"question": None, "reply": REPLY, **{key: value for key, value in SAMPLE.items() if key not in SPEC_METADATA}}
 
 
 class FixtureProvider:
@@ -115,6 +116,8 @@ class StageB4Tests(unittest.TestCase):
         spec = self.assert_spec(head, 2)
         validate_spec(spec, require_confirmable=True)
         self.assertNotIn("question", spec)
+        self.assertNotIn("reply", spec)
+        self.assertEqual(head["summary"], REPLY)
         self.assertEqual(len(requests), 1)
         self.assertEqual(requests[0].output_tokens, MAX_OUTPUT_TOKENS)
         self.assertEqual(json.loads(requests[0].input_text), {
@@ -127,7 +130,7 @@ class StageB4Tests(unittest.TestCase):
 
     def test_only_the_agent_question_is_published_and_bound_to_draft(self):
         question_text = "你好！你希望这个插件帮你做什么？"
-        proposed = {**CANDIDATE, "question": question_text, "goal": "", "pages": [], "workflows": [], "storesData": None,
+        proposed = {**CANDIDATE, "question": question_text, "reply": None, "goal": "", "pages": [], "workflows": [], "storesData": None,
                     "collections": [], "acceptanceCriteria": []}
         events, _ = self.round_trip(spec_json(proposed), "waiting_for_user", body="你好")
         draft, question = events[2:]
@@ -150,7 +153,7 @@ class StageB4Tests(unittest.TestCase):
         spec = self.assert_spec(events[-1])
         validate_spec(spec, require_confirmable=True)
         self.assertEqual(spec["unsupportedItems"], [explanation])
-        self.assertIn("1 项请求超出宿主能力", events[-1]["summary"])
+        self.assertEqual(events[-1]["summary"], REPLY)
 
     def test_invalid_structure_does_not_publish_any_draft(self):
         bad_field = deepcopy(CANDIDATE)
@@ -172,6 +175,11 @@ class StageB4Tests(unittest.TestCase):
             "blank question": spec_json({**CANDIDATE, "question": " "}),
             "invalid question type": spec_json({**CANDIDATE, "question": ["A question"]}),
             "question exceeds wire limit": spec_json({**CANDIDATE, "question": "x" * 2001}),
+            "missing review reply": spec_json({key: value for key, value in CANDIDATE.items() if key != "reply"}),
+            "blank review reply": spec_json({**CANDIDATE, "reply": "  "}),
+            "invalid review reply type": spec_json({**CANDIDATE, "reply": [REPLY]}),
+            "review reply exceeds wire limit": spec_json({**CANDIDATE, "reply": "x" * 2001}),
+            "both question and review reply": spec_json({**CANDIDATE, "question": "What should this tool do?"}),
             "incomplete review": spec_json({**CANDIDATE, "pages": []}),
             "invalid optional field": spec_json(bad_field),
             "duplicate id": spec_json(duplicate),
@@ -213,6 +221,23 @@ class StageB4Tests(unittest.TestCase):
             self.assertIsNone(restarted._claim())
             call = db.execute("SELECT candidate_json, charged_nano_usd FROM dialogue_model_calls").fetchone()
             self.assertEqual(tuple(call), (None, 10800))
+        self.assertEqual(provider.requests, [])
+
+    def test_v4_review_recovery_uses_legacy_summary(self):
+        provider = FixtureProvider(None)
+        legacy = {key: value for key, value in CANDIDATE.items() if key != "reply"}
+        with closing(sqlite3.connect(self.path)) as db:
+            inbox = Inbox(db)
+            coordinator = DialogueCoordinator(inbox, provider, spec_store=self.store)
+            key, _ = self.ingest(coordinator, inbox, MOCK_NOTES_REQUEST)
+            coordinator._claim()
+            with db:
+                db.execute("UPDATE dialogue_model_calls SET status = 'completed', prompt_version = ?, candidate_json = ?",
+                           ("spec-draft-v4", spec_json(legacy)))
+            recovered = DialogueCoordinator(inbox, provider, spec_store=self.store)
+            events = self.page(recovered, key)
+            self.assertEqual(events[-1]["type"], "desktop.review")
+            self.assertIn("电脑已通过规格结构和完整性检查", events[-1]["summary"])
         self.assertEqual(provider.requests, [])
 
 

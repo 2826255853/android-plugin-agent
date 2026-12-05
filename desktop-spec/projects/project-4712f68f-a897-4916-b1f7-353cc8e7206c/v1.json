@@ -1,0 +1,69 @@
+{
+  "acceptanceCriteria": [
+    {
+      "expected": "列表显示该笔记，重启宿主后仍可读取。",
+      "id": "save_note",
+      "scenario": "填写标题后保存笔记"
+    }
+  ],
+  "collections": [
+    {
+      "fields": [
+        {
+          "id": "title",
+          "maxLength": 120,
+          "required": true,
+          "type": "string"
+        },
+        {
+          "id": "body",
+          "maxLength": 5000,
+          "required": false,
+          "type": "string"
+        }
+      ],
+      "id": "notes"
+    }
+  ],
+  "goal": "读取校方数据，生成课表",
+  "pages": [
+    {
+      "id": "notes_list",
+      "name": "笔记列表",
+      "purpose": "查看已保存笔记并进入新增操作。"
+    },
+    {
+      "id": "note_editor",
+      "name": "笔记编辑",
+      "purpose": "输入标题和正文并保存笔记。"
+    }
+  ],
+  "permissions": [
+    {
+      "capability": "data.read",
+      "justification": "展示已保存笔记。"
+    },
+    {
+      "capability": "data.write",
+      "justification": "保存用户新建的笔记。"
+    }
+  ],
+  "projectId": "project-4712f68f-a897-4916-b1f7-353cc8e7206c",
+  "schemaVersion": 1,
+  "status": "confirmed",
+  "storesData": true,
+  "title": "Quick Notes",
+  "unsupportedItems": [],
+  "version": 1,
+  "workflows": [
+    {
+      "id": "create_note",
+      "steps": [
+        "输入标题和正文",
+        "保存",
+        "返回列表并看到新笔记"
+      ],
+      "trigger": "用户点击新增笔记"
+    }
+  ]
+}

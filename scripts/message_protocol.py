@@ -245,7 +245,7 @@ def _validate_confirmation(value: Any) -> None:
 
 
 def _validate_message_send(value: dict[str, Any]) -> None:
-    optional = {"specVersion", "confirmation"}
+    optional = {"specVersion", "confirmation", "modelProvider"}
     _keys(value, {"schemaVersion", "requestId", "createdAt", "operation", "deviceId", "credentialId", "messageId", "projectId", "sequence", "messageType", "body", "bodySha256"}, optional)
     _common(value, response=False)
     if value["operation"] != "message.send":
@@ -265,6 +265,8 @@ def _validate_message_send(value: dict[str, Any]) -> None:
         raise ProtocolError("INVALID_REQUEST", "body-hash")
     if "specVersion" in value:
         _integer(value["specVersion"], "specVersion", minimum=1)
+    if "modelProvider" in value and value["modelProvider"] not in ("openai", "kakou"):
+        raise ProtocolError("INVALID_REQUEST", "model-provider")
     if "confirmation" in value:
         _validate_confirmation(value["confirmation"])
 

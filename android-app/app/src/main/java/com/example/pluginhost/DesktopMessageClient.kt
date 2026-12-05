@@ -133,6 +133,7 @@ internal class DesktopMessageClient {
             .put("messageType", "user.message")
             .put("body", message.body)
             .put("bodySha256", MessageProtocol.sha256Hex(message.body.toByteArray(Charsets.UTF_8)))
+        message.modelProvider?.let { request.put("modelProvider", it) }
         val (status, response) = post(endpoint, "/v1/messages", request, credential.token)
         val value = response.json
         if (status != 200 || response.operation != "message.receipt" ||

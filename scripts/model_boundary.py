@@ -311,5 +311,11 @@ class MockProvider:
                     draft = mock_draft(MOCK_NOTES_REQUEST)
                     draft["goal"] = previous["goal"] or answer
                     question = None
-            return ProviderReply(dumps({**draft, "question": question}, ensure_ascii=False), Usage(24, 12))
+            reply = None
+            if question is None:
+                reply = (
+                    "我拟了一份随手记方案。你可以在列表里查看便签，打开编辑页修改，关闭应用后也能保留记录。"
+                    if user_input is None else "我已根据你的补充更新方案。这个插件会在本机保存记录。\n\n你可以在方案里查看页面和操作流程。"
+                )
+            return ProviderReply(dumps({**draft, "question": question, "reply": reply}, ensure_ascii=False), Usage(24, 12))
         return ProviderReply('{"goal":"Keep short notes","storesData":true}', Usage(24, 12))

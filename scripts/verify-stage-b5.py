@@ -19,7 +19,7 @@ from uuid import uuid4
 from dialogue_coordinator import DialogueCoordinator, envelope, timestamp
 from dialogue_protocol import parse
 from message_protocol import ProtocolError
-from model_boundary import ModelBoundary, ProviderReply, Usage
+from model_boundary import ProviderReply, Usage
 from receiver_inbox import Inbox
 from spec_workflow import SPEC_DIRECTORY, SPEC_METADATA, load_json, spec_json
 
@@ -27,10 +27,11 @@ from spec_workflow import SPEC_DIRECTORY, SPEC_METADATA, load_json, spec_json
 PROJECT = "fixture-notes"
 ROOT = Path(__file__).resolve().parents[1]
 SAMPLE = load_json(SPEC_DIRECTORY / "examples" / "quick-notes-v1.json")
-COMPLETE = {"question": None, **{key: value for key, value in SAMPLE.items() if key not in SPEC_METADATA}}
+COMPLETE = {"question": None, "reply": "I drafted a plugin that keeps your notes on this device.",
+            **{key: value for key, value in SAMPLE.items() if key not in SPEC_METADATA}}
 INCOMPLETE = {
     **COMPLETE, "goal": "", "storesData": None, "pages": [], "collections": [],
-    "workflows": [], "acceptanceCriteria": [], "question": "Should notes still be there after a restart?",
+    "workflows": [], "acceptanceCriteria": [], "question": "Should notes still be there after a restart?", "reply": None,
 }
 
 
@@ -51,11 +52,12 @@ class StageB5Tests(unittest.TestCase):
         self.path = Path(scratch.name) / "inbox.sqlite3"
         self.store = Path(scratch.name) / "projects"
 
-    def make_coordinator(self, responses):
+    def make_coordinator(self, responses, *, provider=None):
         database = sqlite3.connect(":memory:", check_same_thread=False)
         self.addCleanup(database.close)
         inbox = Inbox(database)
-        provider = FixtureProvider([spec_json(item) for item in responses])
+        if provider is None:
+            provider = FixtureProvider([spec_json(item) for item in responses])
         coordinator = DialogueCoordinator(inbox, provider, spec_store=self.store)
         key = ("fixture-phone", PROJECT, str(uuid4()))
         body = "Save short notes locally with a list and editor."
@@ -151,7 +153,6 @@ class StageB5Tests(unittest.TestCase):
         self.assertEqual(failure.exception.code, "EXPIRED_EVENT")
 
     def test_cancel_stops_an_active_model_call(self):
-        database, coordinator, _, key = self.make_coordinator([COMPLETE])
         started = threading.Event()
         stopped = threading.Event()
 
@@ -162,7 +163,7 @@ class StageB5Tests(unittest.TestCase):
                 stopped.set()
                 return ProviderReply(spec_json(COMPLETE), Usage(40, 30))
 
-        coordinator.model = ModelBoundary(coordinator.config, BlockingProvider())
+        database, coordinator, _, key = self.make_coordinator([], provider=BlockingProvider())
         job = coordinator._claim()
         worker = threading.Thread(target=coordinator._call, args=job)
         worker.start()
