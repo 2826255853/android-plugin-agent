@@ -31,6 +31,7 @@ internal fun WorkshopPlugins(
     status: String,
     busy: Boolean,
     onBack: () -> Unit,
+    onCreate: () -> Unit,
     onImport: () -> Unit,
     onOpen: (LocalPluginStore.Installed) -> Unit,
     onRemove: (LocalPluginStore.Installed) -> Unit,
@@ -48,6 +49,11 @@ internal fun WorkshopPlugins(
             contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            item {
+                Button(onClick = onCreate, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
+                    Text("从空白创建")
+                }
+            }
             if (status.isNotEmpty()) item {
                 Surface(color = colors.secondaryContainer, shape = RoundedCornerShape(14.dp)) {
                     Text(status, Modifier.fillMaxWidth().padding(14.dp), color = colors.onSecondaryContainer)
@@ -67,7 +73,7 @@ internal fun WorkshopPlugins(
                     ) {
                         PluginMark()
                         Text("暂无已安装插件", style = MaterialTheme.typography.titleLarge)
-                        Text(if (developerMode) "导入电脑上准备好的 ZIP 插件包。" else "导入电脑上准备好的插件包。",
+                        Text("可以从空白写源码，也可以导入准备好的插件包。",
                             color = colors.onSurfaceVariant)
                     }
                 }

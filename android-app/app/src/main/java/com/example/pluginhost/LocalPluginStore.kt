@@ -108,6 +108,14 @@ internal class LocalPluginStore(context: Context) {
     }
 
     @Synchronized
+    fun installLocalSource(file: File): Installed {
+        val pkg = inspectPackage(file)
+        val records = list()
+        if (records.any { it.id == pkg.id }) fail("INSTALLATION_CHANGED")
+        return installPackage(file, pkg, null, records)
+    }
+
+    @Synchronized
     fun installDelivery(file: File, delivery: DeliveryInstall, checkValidity: () -> Unit) {
         if (hasCommittedDelivery(delivery)) return
         val pkg = try {
@@ -632,7 +640,7 @@ internal class LocalPluginStore(context: Context) {
         private const val CENTRAL_HEADER = 0x02014b50L
         private const val UNIX_TYPE_MASK = 0xF000
         private const val UNIX_REGULAR = 0x8000
-        val KNOWN_CAPABILITIES = setOf("data.read", "data.write", "ui.toast")
+        val KNOWN_CAPABILITIES = setOf("data.read", "data.write", "ui.toast", GDUT_TIMETABLE_CAPABILITY)
         val ID_PATTERN = Regex("[a-z][a-z0-9_]{0,63}")
         private val PATH = Regex("[a-z0-9][a-z0-9._-]*(?:/[a-z0-9][a-z0-9._-]*)*")
         private val EXTENSIONS = setOf("html", "js", "css", "json", "png", "jpg", "jpeg", "webp", "gif", "woff2", "ttf", "ico")

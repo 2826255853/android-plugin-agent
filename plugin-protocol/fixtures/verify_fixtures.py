@@ -27,7 +27,7 @@ MAX_TOTAL_BYTES = 20 * 1024 * 1024
 MAX_COMPRESSION_RATIO = 100
 RESOURCE_PATH = re.compile(r"^[a-z0-9][a-z0-9._-]*(?:/[a-z0-9][a-z0-9._-]*)*$")
 ALLOWED_EXTENSIONS = {".html", ".js", ".css", ".json", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".woff2", ".ttf", ".ico"}
-KNOWN_CAPABILITIES = {"data.read", "data.write", "ui.toast"}
+KNOWN_CAPABILITIES = {"data.read", "data.write", "ui.toast", "gdut.timetable"}
 
 
 class ContractError(Exception):

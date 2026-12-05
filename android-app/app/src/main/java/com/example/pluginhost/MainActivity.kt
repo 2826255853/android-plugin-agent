@@ -59,7 +59,7 @@ import java.security.MessageDigest
 import java.util.WeakHashMap
 
 class MainActivity : ComponentActivity() {
-    private enum class HostPage { Chat, Plugins, Diagnostics }
+    private enum class HostPage { Chat, Plugins, Source, Diagnostics }
 
     private var toastGranted by mutableStateOf(false)
     private var toastCount by mutableIntStateOf(0)
@@ -133,7 +133,7 @@ class MainActivity : ComponentActivity() {
                 BackHandler(enabled = activePlugin != null || page != HostPage.Chat) {
                     when {
                         activePlugin != null -> closePlugin()
-                        page == HostPage.Diagnostics -> page = HostPage.Plugins
+                        page == HostPage.Diagnostics || page == HostPage.Source -> page = HostPage.Plugins
                         else -> page = HostPage.Chat
                     }
                 }
@@ -198,8 +198,12 @@ class MainActivity : ComponentActivity() {
 
                 val active = activePlugin
                 if (active != null) {
+                    var documentView by remember(active.id) { mutableStateOf<WebView?>(null) }
                     Column(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).safeDrawingPadding()) {
                         WorkshopTopBar("${active.name}  ${active.version}", WorkshopGlyph.Back, "返回插件列表", closePlugin)
+                        if (GDUT_TIMETABLE_CAPABILITY in active.capabilities) {
+                            PluginTimetableDocuments(documentView, pluginEntryUrl(active))
+                        }
                         Row(modifier = Modifier.fillMaxWidth()) {
                             if ("data.read" in active.capabilities) {
                                 val granted = "data.read" in grantedPluginCapabilities
@@ -240,8 +244,10 @@ class MainActivity : ComponentActivity() {
                             Text(permissionNote, modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp))
                         }
                         AndroidView(
-                            modifier = Modifier.fillMaxSize(),
-                            factory = { viewContext -> createPluginWebView(viewContext, active) },
+                            modifier = Modifier.fillMaxWidth().weight(1f),
+                            factory = { viewContext ->
+                                createPluginWebView(viewContext, active).also { documentView = it }
+                            },
                             onRelease = { view ->
                                 pluginBridges.remove(view)?.detach(view)
                                 view.stopLoading()
@@ -259,12 +265,22 @@ class MainActivity : ComponentActivity() {
                             },
                         )
                     }
+                } else if (page == HostPage.Source) {
+                    WorkshopSource(
+                        store = pluginStore,
+                        onBack = { page = HostPage.Plugins },
+                        onInstalled = { plugin ->
+                            page = HostPage.Plugins
+                            openPlugin(plugin)
+                        },
+                    )
                 } else if (page == HostPage.Plugins || !developerMode) {
                     WorkshopPlugins(
                         installed = installed,
                         status = packageStatus + packageError?.let { pluginImportError(it, developerMode) }.orEmpty(),
                         busy = packageBusy,
                         onBack = { page = HostPage.Chat },
+                        onCreate = { page = HostPage.Source },
                         onImport = {
                             picker.launch(arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream"))
                         },
@@ -502,8 +518,12 @@ class MainActivity : ComponentActivity() {
         val bridge = InstalledPluginBridge(plugin, pluginDataStore, pluginAccessSession)
         pluginBridges[this] = bridge
         bridgeSupported = bridge.attach(this)
+        loadUrl(pluginEntryUrl(plugin))
+    }
+
+    private fun pluginEntryUrl(plugin: LocalPluginStore.Installed): String {
         val entry = plugin.entry.split('/').joinToString("/") { Uri.encode(it) }
-        loadUrl("${pluginOrigin(plugin.id)}/plugin/$entry")
+        return "${pluginOrigin(plugin.id)}/plugin/$entry"
     }
 
     private fun WebView.configurePluginWebSettings() {

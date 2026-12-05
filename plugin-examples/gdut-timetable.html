@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>广工课表</title>
+<style>
+  :root { color-scheme: light; font-family: system-ui, sans-serif; color: #142729; background: #edf3ef; }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; }
+  main { max-width: 40rem; margin: auto; padding: 16px 16px 24px; }
+  header { padding: 22px 20px; border-radius: 20px; background: #123f37; color: #fff; }
+  h1 { margin: 0; font-size: 1.65rem; letter-spacing: .04em; }
+  header p { margin: 10px 0 0; color: #d9ece5; font-size: .92rem; line-height: 1.6; }
+  .filters { display: flex; flex-wrap: wrap; gap: 10px; margin: 16px 0; }
+  .filters label { display: grid; gap: 5px; flex: 1; min-width: 7rem; font-size: .83rem; }
+  select, input { min-height: 44px; min-width: 0; width: 100%; padding: 8px; font: inherit;
+    color: inherit; background: #fff; border: 1px solid #afc6bd; border-radius: 10px; }
+  h2 { margin: 18px 0 8px; font-size: 1rem; }
+  article { margin: 8px 0; padding: 14px; background: #fff; border: 1px solid #dce8e1; border-radius: 14px; }
+  h3 { margin: 5px 0; font-size: 1.05rem; overflow-wrap: anywhere; }
+  article p { margin: 4px 0 0; color: #425752; overflow-wrap: anywhere; }
+  .period { color: #125844; font-size: .85rem; font-weight: 700; }
+</style>
+<main>
+  <header>
+    <h1>我的课表</h1>
+    <p id="status" role="status">在广工教务打开「课表查询 → 我的课表 → 列表展示」。把周次设为「全部」，查询后将所有页导出为 XLS，再点「导入课表」。</p>
+  </header>
+  <div class="filters" id="filters" hidden>
+    <label>周次<select id="week"><option value="">全部周次</option></select></label>
+    <label>星期<select id="day"><option value="">全部星期</option></select></label>
+    <label>课程搜索<input id="search" type="search" placeholder="课程、地点或教师"></label>
+  </div>
+  <section id="schedule" aria-label="课程列表"></section>
+</main>
+<script>
+  "use strict";
+  const columns = ["课程名称", "班级名称", "人数", "教师", "周次", "星期", "节次", "上课地点",
+    "排课日期", "课序", "类型", "授课内容简介"];
+  const weekdays = ["", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"];
+  const storageKey = "gdut-timetable-v1";
+  const status = document.querySelector("#status");
+  const panel = document.querySelector("#filters");
+  const week = document.querySelector("#week");
+  const day = document.querySelector("#day");
+  const search = document.querySelector("#search");
+  const schedule = document.querySelector("#schedule");
+  let records = [];
+  let storageWarning = "";
+
+  function readSchedule(source) {
+    const workbook = new DOMParser().parseFromString(source, "text/html");
+    for (const table of workbook.querySelectorAll("table")) {
+      const rows = Array.from(table.rows);
+      const cells = row => Array.from(row.cells, cell => cell.textContent.trim());
+      const header = rows.findIndex(row => {
+        const values = cells(row);
+        return ["课程名称", "周次", "星期", "节次", "上课地点"].every(name => values.includes(name));
+      });
+      if (header < 0) continue;
+      const labels = cells(rows[header]);
+      const indices = columns.map(name => labels.indexOf(name));
+      const imported = [];
+      for (const row of rows.slice(header + 1)) {
+        const values = cells(row);
+        const record = indices.map(index => values[index] ?? "");
+        if (!record[0] || !/^\d{1,2}$/.test(record[4]) || !/^[1-7]$/.test(record[5])) continue;
+        imported.push(record);
+      }
+      return imported;
+    }
+    throw new Error("未识别到课表表头。请从「我的课表」的「列表展示」重新导出。");
+  }
+
+  function visibleRows() {
+    const term = search.value.trim().toLocaleLowerCase();
+    return records.filter(row => (!week.value || Number(row[4]) === Number(week.value)) &&
+      (!day.value || row[5] === day.value) &&
+      (!term || [row[0], row[3], row[7]].some(value => value.toLocaleLowerCase().includes(term))))
+      .sort((a, b) => Number(a[4]) - Number(b[4]) || Number(a[5]) - Number(b[5]) ||
+        a[6].slice(0, 2).localeCompare(b[6].slice(0, 2)));
+  }
+
+  function element(tag, text, className) {
+    const node = document.createElement(tag);
+    node.textContent = text;
+    if (className) node.className = className;
+    return node;
+  }
+
+  function render() {
+    const rows = visibleRows();
+    status.textContent = `显示 ${rows.length} 条课程，共导入 ${records.length} 条。${storageWarning}`;
+    const list = document.createDocumentFragment();
+    let previous = "";
+    for (const row of rows) {
+      const group = `第 ${Number(row[4])} 周 · ${weekdays[Number(row[5])]}`;
+      if (group !== previous) {
+        list.append(element("h2", group));
+        previous = group;
+      }
+      const card = document.createElement("article");
+      const periods = /^\d{2}(\d{2})*$/.test(row[6])
+        ? row[6].match(/\d{2}/g).map(Number).join("、") : row[6];
+      if (periods) card.append(element("span", `第 ${periods} 节`, "period"));
+      card.append(element("h3", row[0]));
+      const location = [row[7], row[3], row[8]].filter(Boolean).join(" · ");
+      if (location) card.append(element("p", location));
+      list.append(card);
+    }
+    if (!rows.length) list.append(element("p", "当前筛选没有课程。"));
+    schedule.replaceChildren(list);
+  }
+
+  function display(imported) {
+    records = imported;
+    week.replaceChildren(new Option("全部周次", ""));
+    for (const n of [...new Set(records.map(row => Number(row[4])))].sort((a, b) => a - b)) {
+      week.add(new Option(`第 ${n} 周`, String(n)));
+    }
+    day.value = "";
+    search.value = "";
+    panel.hidden = false;
+    render();
+  }
+
+  for (let n = 1; n < weekdays.length; n++) day.add(new Option(weekdays[n], String(n)));
+  for (const input of [week, day, search]) input.addEventListener("input", render);
+  window.addEventListener("gdut-timetable-import", event => {
+    try {
+      const imported = readSchedule(event.detail);
+      if (!imported.length) throw new Error("导出文件中没有课程，已保留当前课表。");
+      storageWarning = "";
+      try {
+        localStorage.setItem(storageKey, JSON.stringify(imported));
+      } catch {
+        storageWarning = "本次导入未能保存，关闭后请重新导入。";
+      }
+      display(imported);
+    } catch (error) {
+      status.textContent = error.message;
+    }
+  });
+
+  function csvCell(value) {
+    const safe = /^[\s\uFEFF]*[=+\-@]|^[\t\r\n]/.test(value) ? "'" + value : value;
+    return '"' + safe.replaceAll('"', '""') + '"';
+  }
+
+  window.gdutTimetableCsv = () => {
+    const rows = visibleRows();
+    return rows.length ? [columns, ...rows].map(row => row.map(csvCell).join(",")).join("\r\n") + "\r\n" : null;
+  };
+
+  try {
+    const saved = JSON.parse(localStorage.getItem(storageKey));
+    if (Array.isArray(saved) && saved.length && saved.every(row =>
+      Array.isArray(row) && row.length === columns.length && row.every(value => typeof value === "string"))) {
+      display(saved);
+    }
+  } catch {
+    status.textContent = "请重新导入我的课表的列表导出。";
+  }
+</script>
+</html>
