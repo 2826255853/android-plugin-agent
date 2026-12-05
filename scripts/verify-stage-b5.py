@@ -27,10 +27,10 @@ from spec_workflow import SPEC_DIRECTORY, SPEC_METADATA, load_json, spec_json
 PROJECT = "fixture-notes"
 ROOT = Path(__file__).resolve().parents[1]
 SAMPLE = load_json(SPEC_DIRECTORY / "examples" / "quick-notes-v1.json")
-COMPLETE = {key: value for key, value in SAMPLE.items() if key not in SPEC_METADATA}
+COMPLETE = {"question": None, **{key: value for key, value in SAMPLE.items() if key not in SPEC_METADATA}}
 INCOMPLETE = {
     **COMPLETE, "goal": "", "storesData": None, "pages": [], "collections": [],
-    "workflows": [], "acceptanceCriteria": [],
+    "workflows": [], "acceptanceCriteria": [], "question": "Should notes still be there after a restart?",
 }
 
 
@@ -85,9 +85,8 @@ class StageB5Tests(unittest.TestCase):
         return event
 
     def test_two_clarifications_are_bound_and_idempotent(self):
-        database, coordinator, provider, key = self.make_coordinator(
-            [INCOMPLETE, {**INCOMPLETE, "goal": "Keep notes after restart"}, COMPLETE, COMPLETE]
-        )
+        partial = {**INCOMPLETE, "goal": "Keep notes after restart", "question": "What should each note contain?"}
+        database, coordinator, provider, key = self.make_coordinator([INCOMPLETE, partial, COMPLETE, COMPLETE])
         self.run_call(coordinator)
         first = self.events(coordinator, key)[-1]
         first_answer = self.phone_event(key, first, "phone.answer", 1, "Keep notes after restart")
@@ -108,8 +107,11 @@ class StageB5Tests(unittest.TestCase):
         revised_input = json.loads(provider.requests[1].input_text)
         self.assertEqual(revised_input["userInput"]["inReplyTo"], first["eventId"])
         self.assertEqual(revised_input["userInput"]["specSha256"], first["specSha256"])
+        self.assertEqual(revised_input["userInput"]["question"], first["question"])
         self.assertEqual(revised_input["previousDraft"]["version"], first["specVersion"])
-        self.assertEqual(json.loads(provider.requests[2].input_text)["userInput"]["inReplyTo"], second["eventId"])
+        next_input = json.loads(provider.requests[2].input_text)["userInput"]
+        self.assertEqual(next_input["inReplyTo"], second["eventId"])
+        self.assertEqual(next_input["question"], second["question"])
         self.assertEqual(coordinator._session(key)["state"], "result_ready")
         revision = self.phone_event(key, final, "phone.revise", 3, "Add a categories page")
         coordinator.submit(revision)
@@ -121,6 +123,7 @@ class StageB5Tests(unittest.TestCase):
         self.assertEqual(revision_input["userInput"]["type"], "phone.revise")
         self.assertEqual(revision_input["userInput"]["inReplyTo"], final["eventId"])
         self.assertEqual(revision_input["userInput"]["specSha256"], final["specSha256"])
+        self.assertNotIn("question", revision_input["userInput"])
 
     def test_stale_answer_and_cancel_do_not_start_a_call(self):
         _, coordinator, provider, key = self.make_coordinator([INCOMPLETE, COMPLETE])

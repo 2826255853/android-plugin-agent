@@ -1,13 +1,15 @@
-"""Run confirmed ready tasks while the desktop receiver is active."""
+"""Build confirmed tasks and publish their successful snapshots while the receiver is active."""
 
 from __future__ import annotations
 
+import sys
 import threading
 from pathlib import Path
 
 from execution_isolation import SandboxConfig
 from model_boundary import Config, MockProvider
 from openai_model import OpenAIProvider
+from plugin_delivery import DeliveryError
 from plugin_generation import GenerationPipeline
 from plugin_repair import RepairCoordinator
 from relay_model import RelayProvider
@@ -17,10 +19,13 @@ DEFAULT_RUNTIME = Path.home() / "AppData" / "Local" / "AndroidPluginAgent-C4"
 
 
 class AutomaticGeneration:
-    def __init__(self, store, model_config: Config, *, runtime: Path = DEFAULT_RUNTIME,
+    def __init__(self, store, model_config: Config, *, fingerprint: str, publish_delivery,
+                 runtime: Path = DEFAULT_RUNTIME,
                  poll_seconds: float = 1.0):
         self.store = store
         self.model_config = model_config
+        self.fingerprint = fingerprint
+        self.publish_delivery = publish_delivery
         self.runtime = Path(runtime)
         self.poll_seconds = poll_seconds
         self.stopped = threading.Event()
@@ -47,16 +52,27 @@ class AutomaticGeneration:
                                         providers[self.model_config.provider](), pipeline)
         result = coordinator.run(task_id)
         if not result.get("ok"):
-            print(f"automatic generation {task_id}: {result.get('code', 'BUILD_FAILED')}", flush=True)
+            print(f"automatic generation {task_id}: {result.get('code', 'BUILD_FAILED')}", file=sys.stderr, flush=True)
         return True
+
+    def _publish_built(self):
+        for target in self.store.pending_automatic_deliveries(self.fingerprint):
+            if self.stopped.is_set():
+                break
+            try:
+                self.publish_delivery({"deliveryVersion": 1, "type": "delivery.publish", **target})
+            except DeliveryError as error:
+                self.store.fail_automatic_delivery(target["requestId"], error.code)
+                print(f"automatic delivery {target['taskId']}: {error.code}", file=sys.stderr, flush=True)
 
     def _work(self):
         while not self.stopped.is_set():
             try:
+                self._publish_built()
                 tasks = self.store.ready_tasks()
                 if tasks and self._run(tasks[0]):
                     continue
             except Exception as error:
-                print(f"automatic generation unavailable: {type(error).__name__}", flush=True)
+                print(f"automatic generation unavailable: {type(error).__name__}", file=sys.stderr, flush=True)
             self.wake.wait(self.poll_seconds)
             self.wake.clear()

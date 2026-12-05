@@ -89,17 +89,28 @@ class StageC2Tests(unittest.TestCase):
 
     def test_saved_spec_recovers_binding_after_interruption(self):
         event = B6["submit_event"](self.b6.key, self.b6.review)
+        fingerprint = "a" * 64
+        credential = "6c09ad04-eb4c-4238-901a-d2517ce7ca48"
         with closing(sqlite3.connect(self.b6.path)) as database:
             coordinator = self.coordinator(database, self.tasks)
             with patch.object(self.tasks, "bind_confirmed_spec", side_effect=OSError("injected interruption")):
                 with self.assertRaises(OSError):
-                    coordinator.submit(event)
+                    coordinator.submit(event, source_fingerprint=fingerprint, credential_id=credential)
             self.assertTrue(self.b6.version.exists())
+            request_id, = database.execute("SELECT recovery_id FROM dialogue_confirmations").fetchone()
         with closing(sqlite3.connect(self.b6.path)) as database:
             coordinator = self.coordinator(database, self.tasks)
-            with sqlite3.connect(self.tasks.database) as tasks_db:
-                self.assertEqual(1, tasks_db.execute("SELECT count(*) FROM confirmation_tasks").fetchone()[0])
             self.assertEqual("confirmed", self.b6.head(coordinator)["state"])
+            coordinator.submit(event, source_fingerprint=fingerprint,
+                               credential_id="6525e6f2-0bba-40d4-a77c-bd4723850abf")
+        with closing(sqlite3.connect(self.tasks.database)) as tasks_db:
+            self.assertEqual(1, tasks_db.execute("SELECT count(*) FROM confirmation_tasks").fetchone()[0])
+            self.assertEqual(
+                [(request_id, fingerprint, self.b6.key[0], credential)],
+                tasks_db.execute("SELECT request_id, source_fingerprint, device_id, credential_id "
+                                 "FROM automatic_delivery_targets").fetchall(),
+            )
+        self.assertEqual([], self.tasks.pending_automatic_deliveries(fingerprint))
 
     def test_draft_refusal_and_digest_conflict_do_not_bind(self):
         spec = json.loads(self.b6.review["specJson"])

@@ -48,6 +48,8 @@ internal class DesktopConversationSession private constructor(context: Context) 
         private set
     var candidates by mutableStateOf<List<DesktopCandidate>>(emptyList())
         private set
+    var pendingCandidates by mutableStateOf<Map<DesktopProject, DesktopCandidate>>(emptyMap())
+        private set
     var candidateNotice by mutableStateOf<String?>(null)
         private set
     var downloadingCandidate by mutableStateOf<String?>(null)
@@ -116,6 +118,7 @@ internal class DesktopConversationSession private constructor(context: Context) 
                 pairingStore.save(pairing)
                 candidateStore.reconcilePairing(pairing)
             }
+            pendingCandidates = emptyMap()
             link = newLink
             connection = "CONNECTED"
             scheduleCandidateExpiry()
@@ -137,6 +140,11 @@ internal class DesktopConversationSession private constructor(context: Context) 
     }
 
     fun openProject(selected: DesktopProject) = work {
+        selectProject(selected)
+        syncCandidates()
+    }
+
+    private suspend fun selectProject(selected: DesktopProject) {
         messages = io { store.messages(selected.id) }
         dialogueHeads = io { store.dialogueHeads(selected.id) }
         rejectedDialogues = io { store.rejectedDialogues(selected.id) }
@@ -146,7 +154,7 @@ internal class DesktopConversationSession private constructor(context: Context) 
         candidates = emptyList()
         candidateNotice = null
         project = selected
-        syncCandidates()
+        loadCandidates(selected)
     }
 
     fun closeProject() {
@@ -226,13 +234,44 @@ internal class DesktopConversationSession private constructor(context: Context) 
 
     fun refreshCandidates() = work { syncCandidates() }
 
+    suspend fun pollCandidates(fingerprint: String) {
+        var interval = CANDIDATE_POLL_MS
+        while (link?.endpoint?.fingerprint == fingerprint && link?.blockedReason == null) {
+            var retry = false
+            val linkedProjects = projects.filter { it.fingerprint == fingerprint }
+            for (selected in linkedProjects.sortedBy { it != project }) {
+                val synced = workLock.withLock {
+                    if (busy) true else syncCandidates(selected, automatic = true)
+                }
+                if (!synced) {
+                    retry = true
+                    break
+                }
+            }
+            interval = if (retry) (interval * 2).coerceAtMost(30_000L) else CANDIDATE_POLL_MS
+            delay(interval)
+        }
+    }
+
+    fun reviewOfferedCandidate(selected: DesktopProject, candidate: DesktopCandidate, onOpened: () -> Unit) = work {
+        if (link?.endpoint?.fingerprint != selected.fingerprint || link?.blockedReason != null) return@work
+        if (project != selected) selectProject(selected)
+        if (project != selected) return@work
+        onOpened()
+        if (candidates.any { it.key == candidate.key && it.downloadable }) downloadCandidate(selected, candidate)
+        if (project == selected) verifyCandidate(selected, candidate)
+    }
+
     fun downloadCandidate(candidate: DesktopCandidate) = work {
-        val selected = project ?: return@work
-        val current = link ?: return@work
-        val identity = device ?: return@work
+        project?.let { downloadCandidate(it, candidate) }
+    }
+
+    private suspend fun downloadCandidate(selected: DesktopProject, candidate: DesktopCandidate) {
+        val current = link ?: return
+        val identity = device ?: return
         if (current.blockedReason != null || selected.fingerprint != current.endpoint.fingerprint ||
             candidates.none { it.key == candidate.key && it.downloadable }
-        ) return@work
+        ) return
         downloadingCandidate = candidate.key
         candidateNotice = null
         try {
@@ -269,8 +308,11 @@ internal class DesktopConversationSession private constructor(context: Context) 
     }
 
     fun verifyCandidate(candidate: DesktopCandidate) = work {
-        val selected = project ?: return@work
-        if (candidates.none { it.key == candidate.key && it.state == "transferred" }) return@work
+        project?.let { verifyCandidate(it, candidate) }
+    }
+
+    private suspend fun verifyCandidate(selected: DesktopProject, candidate: DesktopCandidate) {
+        if (candidates.none { it.key == candidate.key && it.state == "transferred" }) return
         candidateNotice = null
         try {
             io { candidateStore.verify(candidate.key) }
@@ -346,13 +388,12 @@ internal class DesktopConversationSession private constructor(context: Context) 
         if (it.id != candidate.credentialId) throw DesktopFailure("DELIVERY_BINDING_MISMATCH")
     }
 
-    private suspend fun syncCandidates() {
-        val selected = project ?: return
-        val identity = device ?: return
-        loadCandidates(selected)
-        val current = link ?: return
-        if (current.endpoint.fingerprint != selected.fingerprint || current.blockedReason != null) return
-        candidateNotice = null
+    private suspend fun syncCandidates(selected: DesktopProject? = project, automatic: Boolean = false): Boolean {
+        selected ?: return true
+        val identity = device ?: return true
+        val current = link ?: return true
+        if (current.endpoint.fingerprint != selected.fingerprint || current.blockedReason != null) return true
+        if (!automatic && project == selected) candidateNotice = null
         try {
             val credential = io { credential() }
             val context = DeliveryProtocol.Scope(selected.fingerprint, identity.id, credential.id, selected.id)
@@ -379,16 +420,19 @@ internal class DesktopConversationSession private constructor(context: Context) 
                     io { candidateStore.observe(client.lookupCandidate(current.endpoint, credential, context, candidate.id)) }
                 } catch (failure: DesktopFailure) {
                     handleCandidateFailure(current, selected, candidate, failure, downloading = false)
-                    if (failure.pairingLost) return
+                    if (failure.pairingLost) return false
                 }
             }
+            return true
         } catch (failure: DesktopFailure) {
             if (failure.pairingLost) blockPairing(current, failure.code)
-            if (project == selected) candidateNotice = failure.code
+            if (!automatic && project == selected) candidateNotice = failure.code
+            return false
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
-            if (project == selected) candidateNotice = "CANDIDATE_STORAGE"
+            if (!automatic && project == selected) candidateNotice = "CANDIDATE_STORAGE"
+            return false
         } finally {
             scheduleCandidateExpiry()
             loadCandidates(selected)
@@ -419,10 +463,16 @@ internal class DesktopConversationSession private constructor(context: Context) 
     }
 
     private suspend fun loadCandidates(selected: DesktopProject) {
-        val updated = io { candidateStore.list(selected.id) }
-        if (project == selected) {
-            candidates = updated.sortedWith(compareByDescending<DesktopCandidate> { it.pending }
-                .thenByDescending { it.receipt.getString("offeredAt") })
+        val updated = io { candidateStore.list(selected.id) }.sortedWith(
+            compareByDescending<DesktopCandidate> { it.pending }.thenByDescending { it.receipt.getString("offeredAt") },
+        )
+        if (project == selected) candidates = updated
+        val current = link
+        val pending = updated.firstOrNull { it.pending && it.fingerprint == selected.fingerprint }
+        if (pending != null && current?.endpoint?.fingerprint == selected.fingerprint && current.blockedReason == null) {
+            pendingCandidates = pendingCandidates + (selected to pending)
+        } else {
+            pendingCandidates = pendingCandidates - selected
         }
     }
 
@@ -432,7 +482,7 @@ internal class DesktopConversationSession private constructor(context: Context) 
             try {
                 while (true) {
                     val next = io { candidateStore.sweep() }
-                    project?.let { loadCandidates(it) }
+                    for (selected in pendingCandidates.keys + listOfNotNull(project)) loadCandidates(selected)
                     if (next == null) break
                     delay((next - System.currentTimeMillis()).coerceIn(1, 60_000))
                 }
@@ -616,12 +666,13 @@ internal class DesktopConversationSession private constructor(context: Context) 
 
     private suspend fun blockPairing(current: DesktopLink, reason: String) {
         val blocked = current.copy(blockedReason = reason)
-        link = blocked
         io {
             val pairing = DesktopPairing(blocked, null)
             pairingStore.save(pairing)
             candidateStore.reconcilePairing(pairing)
         }
+        pendingCandidates = emptyMap()
+        link = blocked
         scheduleCandidateExpiry()
     }
 
@@ -675,6 +726,7 @@ private val DesktopFailure.pairingLost: Boolean
 private val dialogueRefreshErrors = setOf("STALE_EVENT", "EXPIRED_EVENT", "SPEC_MISMATCH", "INVALID_STATE")
 private val dialogueCursorErrors = setOf("SESSION_NOT_FOUND", "INVALID_CURSOR", "CURSOR_EXPIRED")
 private const val DIALOGUE_POLL_MS = 3_000L
+private const val CANDIDATE_POLL_MS = 5_000L
 
 internal fun candidateFailureText(code: String, developerMode: Boolean) = when (code) {
     "DELIVERY_EXPIRED" -> "候选包已过期。"

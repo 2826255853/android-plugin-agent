@@ -62,11 +62,16 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
 @Composable
-internal fun DesktopCandidatePanel(session: DesktopConversationSession, canConnect: Boolean, onDismiss: () -> Unit) {
+internal fun DesktopCandidatePanel(
+    session: DesktopConversationSession,
+    canConnect: Boolean,
+    initialReviewKey: String?,
+    onDismiss: () -> Unit,
+) {
     val developerMode = LocalDeveloperMode.current
     val maxHeight = (LocalConfiguration.current.screenHeightDp * 0.60f).dp
     val listState = rememberLazyListState()
-    var reviewKey by rememberSaveable { mutableStateOf<String?>(null) }
+    var reviewKey by rememberSaveable { mutableStateOf(initialReviewKey) }
     var resultKey by rememberSaveable { mutableStateOf<String?>(null) }
     val firstPending = session.candidates.firstOrNull { it.pending }?.key
     LaunchedEffect(firstPending) { if (firstPending != null) listState.scrollToItem(0) }
@@ -284,12 +289,12 @@ internal fun DesktopDialogueState(event: JSONObject, rejected: Boolean) {
             "confirmed" -> if (developerMode) "规格已确认" else "方案已确认"
             else -> if (developerMode) "规格会话已连接" else "对话已连接"
         }
-        "desktop.question" -> if (developerMode) "规格会话等待补充" else "请补充信息"
+        "desktop.question" -> if (developerMode) "规格会话等待补充" else null
         "desktop.draft" -> if (developerMode) "规格草案已收到" else "已收到方案草稿"
         "desktop.review" -> if (developerMode) "规格等待审阅" else "方案待确认"
         else -> if (developerMode) "规格会话处理失败" else "处理失败"
     }
-    Text(state, style = MaterialTheme.typography.labelLarge)
+    state?.let { Text(it, style = MaterialTheme.typography.labelLarge) }
     when (type) {
         "desktop.status" -> if (developerMode && event.optString("state") == "confirmed") {
             Text("规格版本 ${event.getInt("specVersion")}")

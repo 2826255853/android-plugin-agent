@@ -8,6 +8,7 @@ import os
 import runpy
 import subprocess
 import sys
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -36,10 +37,12 @@ def pass_isolation(_config, profile, _files, **_kwargs):
     return {"code": "OK", "exitCode": 0, "output": INTERACTION_PASS if profile == "preview" else ""}
 
 
-def build(store: TaskStore, config: SandboxConfig | None = None) -> dict:
-    spec = {**SPEC, "status": "confirmed"}
+def build(store: TaskStore, config: SandboxConfig | None = None, *,
+          project_id=SPEC["projectId"], delivery_target=None) -> dict:
+    spec = {**SPEC, "status": "confirmed", "projectId": project_id}
     task = store.bind_confirmed_spec(spec, confirmation_event_id=str(uuid4()),
-                                     expected_sha256=digest(encoded(spec)), max_cost_micros=100_000)
+                                     expected_sha256=digest(encoded(spec)), max_cost_micros=100_000,
+                                     delivery_target=delivery_target)
     task_id = task["taskId"]
     if config is None:
         config = SandboxConfig(Path("qemu.exe"), Path("image"), "0" * 64, "0" * 64)
@@ -48,7 +51,7 @@ def build(store: TaskStore, config: SandboxConfig | None = None) -> dict:
     else:
         report = GenerationPipeline(store, config).run(task_id)
     assert report["ok"], report
-    return artifact_record(store, report["artifact"]["sha256"])
+    return artifact_record(store, report["artifact"]["sha256"], task_id=task_id)
 
 
 def request(record, fingerprint="a" * 64, device=DEVICE, credential=CREDENTIAL) -> dict:
@@ -212,6 +215,46 @@ class PublicationTests(unittest.TestCase):
             self.assertEqual(published, receiver.command(command(req)))
             shown = receiver.command(f"delivery show {receipt['deliveryId']}")
             self.assertEqual(("offered", receipt), (shown["status"], shown["receipt"]))
+            receiver.stop()
+
+    def test_startup_publishes_pending_build_once_for_the_original_credential(self):
+        if os.name != "nt":
+            self.skipTest("receiver TLS and pairing storage use Windows DPAPI")
+        console = A2["Console"]
+        with console(self.root, "127.0.0.1", task_store=self.store.root) as receiver:
+            def pair():
+                code = receiver.command("pair")["pairingCode"]
+                return A2["pairing_decision"](receiver, A2["pairing_request"](code, device_id=DEVICE), "approve")
+
+            old = pair()
+            current = pair()
+            fingerprint = receiver.pin
+            receiver.stop(old["credential"], current["credential"])
+
+        original = {"requestId": str(uuid4()), "sourceFingerprint": fingerprint,
+                    "deviceId": DEVICE, "credentialId": old["credentialId"]}
+        target = {**original, "requestId": str(uuid4()), "credentialId": current["credentialId"]}
+        build(self.store, project_id="revoked-delivery", delivery_target=original)
+        record = build(self.store, project_id="active-delivery", delivery_target=target)
+        self.assert_empty()
+        self.assertEqual(2, len(self.store.pending_automatic_deliveries(fingerprint)))
+        self.assertEqual([], self.store.pending_automatic_deliveries("f" * 64))
+        with console(self.root, "127.0.0.1", task_store=self.store.root) as receiver:
+            deadline = time.monotonic() + 10
+            while self.store.pending_automatic_deliveries(fingerprint) and time.monotonic() < deadline:
+                time.sleep(0.1)
+            self.assertEqual([], self.store.pending_automatic_deliveries(fingerprint))
+            receiver.stop()
+        with console(self.root, "127.0.0.1", task_store=self.store.root) as receiver:
+            with self.store._transaction() as db:
+                offer, = db.execute("SELECT request_id, receipt_json FROM candidate_deliveries").fetchall()
+                rejected = db.execute("SELECT failure_code FROM automatic_delivery_targets WHERE request_id = ?",
+                                      (original["requestId"],)).fetchone()
+            receipt = delivery_protocol.parse(offer["receipt_json"])
+            self.assertEqual("DEVICE_REVOKED", rejected[0])
+            self.assertEqual(target["requestId"], offer["request_id"])
+            self.assertEqual((target["credentialId"], record["buildId"]),
+                             (receipt["credentialId"], receipt["buildId"]))
             receiver.stop()
 
 

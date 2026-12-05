@@ -376,7 +376,7 @@ class Receiver:
                 return page, headers
             if kind == "dialogue.ack":
                 return self.dialogue.acknowledge(request), {}
-            return self.dialogue.submit(request), {}
+            return self.dialogue.submit(request, source_fingerprint=self.fingerprint, credential_id=credential_id), {}
 
     @staticmethod
     def dialogue_error(request: dict | None, code: str) -> dict:
@@ -873,6 +873,8 @@ def running_receiver(bind: str, port: int, *, model_provider: str = DEFAULT_MODE
             automatic_generation = AutomaticGeneration(
                 server.receiver.task_store,
                 Config(config.provider, config.model, MAX_PROJECT_BUDGET),
+                fingerprint=server.receiver.fingerprint,
+                publish_delivery=server.receiver.publish_delivery,
             )
             automatic_generation.start()
             worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1})

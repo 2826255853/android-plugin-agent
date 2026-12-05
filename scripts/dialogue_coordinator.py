@@ -92,6 +92,7 @@ class DialogueCoordinator:
                 project_id TEXT NOT NULL,
                 session_id TEXT NOT NULL,
                 payload TEXT NOT NULL,
+                delivery_target TEXT,
                 finished INTEGER NOT NULL DEFAULT 0,
                 FOREIGN KEY (device_id, project_id, session_id)
                     REFERENCES dialogue_sessions(device_id, project_id, session_id)
@@ -121,6 +122,9 @@ class DialogueCoordinator:
                     REFERENCES dialogue_sessions(device_id, project_id, session_id)
             );
         """)
+        columns = {row[1] for row in self.database.execute("PRAGMA table_info(dialogue_confirmations)")}
+        if "delivery_target" not in columns:
+            self.database.execute("ALTER TABLE dialogue_confirmations ADD COLUMN delivery_target TEXT")
         self._migrate_model_calls()
         with self.database:
             self.database.execute("CREATE INDEX IF NOT EXISTS dialogue_calls_project "
@@ -229,7 +233,7 @@ class DialogueCoordinator:
                     self._publish(key, "desktop.error", code="MODEL_USAGE_UNCERTAIN")
 
             legacy_calls = self.database.execute("""
-                SELECT c.device_id, c.project_id, c.session_id, c.request_id, c.candidate_json
+                SELECT c.device_id, c.project_id, c.session_id, c.request_id, c.candidate_json, c.prompt_version
                 FROM dialogue_model_calls c JOIN dialogue_sessions s USING (device_id, project_id, session_id)
                 WHERE c.status = 'completed' AND c.candidate_json IS NOT NULL AND s.state = 'running'
             """).fetchall()
@@ -239,7 +243,7 @@ class DialogueCoordinator:
                     candidate = strict_object(row["candidate_json"])
                 except ProtocolError:
                     candidate = None
-                checked, error = self._check_draft(key, candidate)
+                checked, error = self._check_draft(key, candidate, prompt_version=row["prompt_version"])
                 self._publish_checked(key, checked, error)
                 self.database.execute("""
                     UPDATE dialogue_model_calls SET status = ?, candidate_json = NULL, error_code = ?
@@ -308,11 +312,13 @@ class DialogueCoordinator:
                 if "specJson" not in draft or any(draft[name] != phone_event[name] for name in ("specVersion", "specSha256")):
                     self._publish(key, "desktop.error", code="MODEL_REQUEST_CONFLICT")
                     return key, None
+                user_input = {name: phone_event[name] for name in
+                              ("type", "text", "inReplyTo", "specVersion", "specSha256")}
+                if phone_event["type"] == "phone.answer":
+                    user_input["question"] = json.loads(linked["payload"])["question"]
                 request_input = draft_input(
                     row["body"], key[1], version,
-                    previous_spec=json.loads(draft["specJson"]),
-                    user_input={name: phone_event[name] for name in
-                                ("type", "text", "inReplyTo", "specVersion", "specSha256")},
+                    previous_spec=json.loads(draft["specJson"]), user_input=user_input,
                 )
             calls = self.database.execute("""
                 SELECT COUNT(*) FROM dialogue_model_calls WHERE device_id = ? AND project_id = ? AND session_id = ?
@@ -321,6 +327,7 @@ class DialogueCoordinator:
                 self._publish(key, "desktop.error", code="MODEL_ROUND_LIMIT")
                 return key, None
             request = Request(uuid4(), key[1], UUID(key[2]), request_input,
+                              timeout_seconds=30 if self.config.provider == "kakou" else 15,
                               output_tokens=MAX_OUTPUT_TOKENS, prompt_version=DRAFT_PROMPT_VERSION)
             reserve = RATES[self.config.provider].ceiling(request.output_tokens)
             totals = self._project_totals(key[1])
@@ -362,7 +369,7 @@ class DialogueCoordinator:
             cancelled = session["state"] == "cancelled"
             checked = None
             if not error and not cancelled:
-                checked, error = self._check_draft(key, candidate)
+                checked, error = self._check_draft(key, candidate, prompt_version=request.prompt_version)
             settled = self.database.execute("""
                 UPDATE dialogue_model_calls SET status = ?, exact_charge = ?,
                     charged_nano_usd = ?,
@@ -424,10 +431,16 @@ class DialogueCoordinator:
                 WHERE request_id = ? AND status = 'uncertain'
             """, (*values, request_id))
 
-    def _check_draft(self, key, candidate):
+    def _check_draft(self, key, candidate, *, prompt_version=None):
         try:
+            question = None
+            if prompt_version == DRAFT_PROMPT_VERSION:
+                if not isinstance(candidate, dict) or "question" not in candidate:
+                    raise SpecError("model must explicitly provide a question or null")
+                candidate = candidate.copy()
+                question = candidate.pop("question")
             version = next_version(self.spec_store, key[1])
-            return check_draft(candidate, key[1], version, self.spec_store), None
+            return check_draft(candidate, key[1], version, question=question), None
         except SpecError:
             return None, "MODEL_INVALID_OUTPUT"
 
@@ -510,7 +523,7 @@ class DialogueCoordinator:
             """, (through, *key))
             return envelope(key, "dialogue.ack", through=through)
 
-    def submit(self, event):
+    def submit(self, event, *, source_fingerprint=None, credential_id=None):
         key = scope(event)
         kind = event["type"]
         with self.lock:
@@ -533,10 +546,16 @@ class DialogueCoordinator:
                 if decision == "duplicate":
                     return self._submission_receipt(key, event, duplicate=True)
                 if kind == "phone.confirm":
+                    recovery_id = str(uuid4())
+                    delivery_target = encode({
+                        "requestId": recovery_id, "sourceFingerprint": source_fingerprint,
+                        "deviceId": key[0], "credentialId": credential_id,
+                    }) if source_fingerprint is not None and credential_id is not None else None
                     confirmation = self.database.execute("""
-                        INSERT INTO dialogue_confirmations (recovery_id, device_id, project_id, session_id, payload)
-                        VALUES (?, ?, ?, ?, ?) RETURNING *
-                    """, (str(uuid4()), *key, encode(event))).fetchall()[0]
+                        INSERT INTO dialogue_confirmations
+                            (recovery_id, device_id, project_id, session_id, payload, delivery_target)
+                        VALUES (?, ?, ?, ?, ?, ?) RETURNING *
+                    """, (recovery_id, *key, encode(event), delivery_target)).fetchall()[0]
                 else:
                     self._record_submission(key, event)
                     state = "cancelled" if kind in {"phone.cancel", "phone.reject"} else "queued"
@@ -596,7 +615,8 @@ class DialogueCoordinator:
         recovery_link = self._recovery_link(row)
         with self.transaction():
             head = self._head(key, self._session(key))
-            error = self._save_review(key, event, head, recovery_link)
+            target = json.loads(row["delivery_target"]) if row["delivery_target"] else None
+            error = self._save_review(key, event, head, recovery_link, target)
             self.database.execute("UPDATE dialogue_confirmations SET finished = 1 WHERE recovery_id = ?",
                                   (row["recovery_id"],))
         self._clean_confirmation(row, recovery_link)
@@ -613,12 +633,12 @@ class DialogueCoordinator:
             # The receipt is already durable. Startup can retry cleanup.
             print("dialogue: INTERNAL_ERROR", file=sys.stderr, flush=True)
 
-    def _save_review(self, key, event, head, recovery_link):
+    def _save_review(self, key, event, head, recovery_link, delivery_target):
         version = event["specVersion"]
         try:
             validate(head)
             draft = strict_object(head["specJson"])
-            fields, decision = check_draft(draft, key[1], version, self.spec_store)
+            fields, decision = check_draft(draft, key[1], version)
             if (head["type"] != "desktop.review" or "summary" not in decision
                     or fields["specSha256"] != event["specSha256"]
                     or fields["specJson"] != head["specJson"] or head["eventId"] != event["inReplyTo"]):
@@ -651,6 +671,7 @@ class DialogueCoordinator:
             self.task_store.bind_confirmed_spec(
                 load_json(destination), confirmation_event_id=event["eventId"],
                 expected_sha256=saved_digest, max_cost_micros=self.task_max_cost_micros,
+                delivery_target=delivery_target,
             )
         self._record_submission(key, event)
         self._publish(

@@ -18,14 +18,14 @@ from message_protocol import ProtocolError
 from model_boundary import MAX_OUTPUT_BYTES, MAX_OUTPUT_TOKENS, PROMPT_VERSION, ProviderReply, Usage
 from receiver_inbox import Inbox
 from spec_workflow import (
-    SPEC_DIRECTORY, SPEC_METADATA, SUPPORTED_CAPABILITIES, SpecError, load_json, review_spec, save_confirmed,
+    SPEC_DIRECTORY, SPEC_METADATA, SUPPORTED_CAPABILITIES, SpecError, load_json, save_confirmed,
     spec_json, validate_spec,
 )
 
 
 PROJECT = "fixture-notes"
 SAMPLE = load_json(SPEC_DIRECTORY / "examples" / "quick-notes-v1.json")
-CANDIDATE = {key: value for key, value in SAMPLE.items() if key not in SPEC_METADATA}
+CANDIDATE = {"question": None, **{key: value for key, value in SAMPLE.items() if key not in SPEC_METADATA}}
 
 
 class FixtureProvider:
@@ -108,43 +108,43 @@ class StageB4Tests(unittest.TestCase):
         before = saved.read_bytes()
         # Even plausible model-supplied metadata is replaced by desktop values.
         proposed = {**CANDIDATE, "projectId": "another-project", "version": 91, "status": "confirmed", "schemaVersion": 9}
-        events, requests = self.round_trip(spec_json(proposed), "result_ready")
+        body = "在本机保存便签。"
+        events, requests = self.round_trip(spec_json(proposed), "result_ready", body=body)
         self.assertEqual([event["type"] for event in events[2:]], ["desktop.review"])
         head = events[-1]
         spec = self.assert_spec(head, 2)
         validate_spec(spec, require_confirmable=True)
+        self.assertNotIn("question", spec)
         self.assertEqual(len(requests), 1)
         self.assertEqual(requests[0].output_tokens, MAX_OUTPUT_TOKENS)
         self.assertEqual(json.loads(requests[0].input_text), {
-            "userMessage": MOCK_NOTES_REQUEST,
+            "userMessage": body,
             "project": {"projectId": PROJECT, "nextSpecVersion": 2},
             "hostCapabilities": SUPPORTED_CAPABILITIES,
         })
         self.assertEqual(list(saved.parent.iterdir()), [saved])
         self.assertEqual(saved.read_bytes(), before)
 
-    def test_missing_decisions_are_stage21_questions_bound_to_draft(self):
-        proposed = {**CANDIDATE, "goal": " ", "pages": [], "workflows": [], "storesData": None,
+    def test_only_the_agent_question_is_published_and_bound_to_draft(self):
+        question_text = "你好！你希望这个插件帮你做什么？"
+        proposed = {**CANDIDATE, "question": question_text, "goal": "", "pages": [], "workflows": [], "storesData": None,
                     "collections": [], "acceptanceCriteria": []}
-        events, _ = self.round_trip(spec_json(proposed), "waiting_for_user")
+        events, _ = self.round_trip(spec_json(proposed), "waiting_for_user", body="你好")
         draft, question = events[2:]
         self.assertEqual((draft["type"], question["type"]), ("desktop.draft", "desktop.question"))
         spec = self.assert_spec(draft)
         self.assertEqual(question["specSha256"], draft["specSha256"])
         self.assertEqual(question["specVersion"], draft["specVersion"])
-        expected = review_spec(spec, self.store)["questions"]
-        self.assertEqual(question["question"].splitlines(), [item["question"] for item in expected])
+        self.assertEqual(question["question"], question_text)
+        self.assertNotIn("question", spec)
         with self.assertRaises(SpecError):
             validate_spec(spec, require_confirmable=True)
 
     def test_unknown_capability_requires_explanation_before_review(self):
         requested = {"capability": "device.contacts", "justification": "选取联系人。"}
         proposed = {**CANDIDATE, "permissions": [*CANDIDATE["permissions"], requested]}
-        events, _ = self.round_trip(spec_json(proposed), "waiting_for_user")
-        spec = self.assert_spec(events[2])
-        with self.assertRaisesRegex(SpecError, "reason and alternative"):
-            validate_spec(spec, require_confirmable=True)
-        self.assertIn("替代方案", events[-1]["question"])
+        events, _ = self.round_trip(spec_json(proposed), "failed")
+        self.assertEqual(events[-1]["code"], "MODEL_INVALID_OUTPUT")
         explanation = {"request": requested["capability"], "reason": "宿主未开放通讯录。", "alternative": "手动输入名称。"}
         events, _ = self.round_trip(spec_json({**proposed, "unsupportedItems": [explanation]}), "result_ready")
         spec = self.assert_spec(events[-1])
@@ -168,6 +168,11 @@ class StageB4Tests(unittest.TestCase):
             "model validation claim": spec_json({**CANDIDATE, "verified": True}),
             "model revision metadata": spec_json({**CANDIDATE, "revision": {"baseVersion": 1}}),
             "missing key": spec_json(missing),
+            "missing clarification decision": spec_json({key: value for key, value in CANDIDATE.items() if key != "question"}),
+            "blank question": spec_json({**CANDIDATE, "question": " "}),
+            "invalid question type": spec_json({**CANDIDATE, "question": ["A question"]}),
+            "question exceeds wire limit": spec_json({**CANDIDATE, "question": "x" * 2001}),
+            "incomplete review": spec_json({**CANDIDATE, "pages": []}),
             "invalid optional field": spec_json(bad_field),
             "duplicate id": spec_json(duplicate),
             "goal exceeds schema limit": spec_json({**CANDIDATE, "goal": "x" * 2001}),

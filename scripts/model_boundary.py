@@ -295,6 +295,7 @@ class MockProvider:
         if request.prompt_version == DRAFT_PROMPT_VERSION:
             input_value = strict_object(request.input_text)
             draft = mock_draft(input_value["userMessage"])
+            question = None if draft["goal"] else "你想做个什么样的插件？说说希望它帮你做什么就行。"
             user_input = input_value.get("userInput")
             if user_input is not None:
                 previous = input_value["previousDraft"]
@@ -302,10 +303,13 @@ class MockProvider:
                 if user_input["type"] == "phone.revise":
                     draft = mock_draft(MOCK_NOTES_REQUEST)
                     draft["goal"] = previous["goal"] or answer
+                    question = None
                 elif not previous.get("goal", "").strip():
                     draft = {**previous, "goal": answer}
+                    question = "这些内容只保存在这台设备上就可以吗？"
                 elif previous.get("storesData") is None:
                     draft = mock_draft(MOCK_NOTES_REQUEST)
                     draft["goal"] = previous["goal"] or answer
-            return ProviderReply(dumps(draft, ensure_ascii=False), Usage(24, 12))
+                    question = None
+            return ProviderReply(dumps({**draft, "question": question}, ensure_ascii=False), Usage(24, 12))
         return ProviderReply('{"goal":"Keep short notes","storesData":true}', Usage(24, 12))

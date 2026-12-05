@@ -134,6 +134,14 @@ class TaskStore:
                     task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id),
                     UNIQUE(project_id, spec_version)
                 );
+                CREATE TABLE IF NOT EXISTS automatic_delivery_targets (
+                    task_id TEXT PRIMARY KEY REFERENCES confirmation_tasks(task_id),
+                    request_id TEXT NOT NULL UNIQUE,
+                    source_fingerprint TEXT NOT NULL,
+                    device_id TEXT NOT NULL,
+                    credential_id TEXT NOT NULL,
+                    failure_code TEXT
+                );
                 CREATE TABLE IF NOT EXISTS candidate_deliveries (
                     id TEXT PRIMARY KEY, request_id TEXT NOT NULL UNIQUE, request_json TEXT NOT NULL,
                     build_id INTEGER NOT NULL REFERENCES builds(seq),
@@ -254,7 +262,7 @@ class TaskStore:
     def bind_confirmed_spec(self, spec: dict[str, Any], *, confirmation_event_id: str,
                             expected_sha256: str, max_cost_micros: int,
                             max_duration_seconds: int = 600, max_repair_rounds: int = 3,
-                            max_tool_calls: int = 128) -> dict[str, Any]:
+                            max_tool_calls: int = 128, delivery_target: dict[str, str] | None = None) -> dict[str, Any]:
         """Idempotently bind one persisted confirmation event to its task snapshot."""
         need(isinstance(confirmation_event_id, str) and 1 <= len(confirmation_event_id) <= 128,
              "INVALID_CONFIRMATION_EVENT")
@@ -301,6 +309,15 @@ class TaskStore:
                 task = self._task(db, task_id)
                 self._event(db, task, "CONFIRMED_SPEC_BOUND", confirmationEventId=confirmation_event_id,
                             specVersion=version, specSha256=expected_sha256)
+            if delivery_target is not None:
+                target = (delivery_target["requestId"], delivery_target["sourceFingerprint"],
+                          delivery_target["deviceId"], delivery_target["credentialId"])
+                db.execute("""INSERT INTO automatic_delivery_targets
+                    (task_id, request_id, source_fingerprint, device_id, credential_id)
+                    VALUES (?, ?, ?, ?, ?) ON CONFLICT(task_id) DO NOTHING""", (task_id, *target))
+                stored_target = db.execute("""SELECT request_id, source_fingerprint, device_id, credential_id
+                    FROM automatic_delivery_targets WHERE task_id = ?""", (task_id,)).fetchone()
+                need(tuple(stored_target) == target, "CONFIRMATION_EVENT_CONFLICT")
         return self.inspect(task_id)
 
     def _start(self, db: sqlite3.Connection, task: dict[str, Any]) -> str | None:
@@ -462,6 +479,26 @@ class TaskStore:
         with self._transaction() as db:
             return [row[0] for row in db.execute(
                 "SELECT id FROM tasks WHERE status = 'ready' ORDER BY created_at, id")]
+
+    def pending_automatic_deliveries(self, fingerprint: str) -> list[dict[str, Any]]:
+        with self._transaction() as db:
+            return [dict(row) for row in db.execute("""
+                SELECT a.request_id AS requestId, a.source_fingerprint AS sourceFingerprint,
+                       a.device_id AS deviceId, a.credential_id AS credentialId, t.id AS taskId,
+                       t.project_id AS projectId, b.seq AS buildId,
+                       json_extract(b.report_json, '$.artifact.sha256') AS packageSha256
+                FROM automatic_delivery_targets a JOIN tasks t ON t.id = a.task_id
+                JOIN builds b ON b.task_id = t.id AND b.repair_round = t.repair_rounds
+                WHERE a.source_fingerprint = ? AND a.failure_code IS NULL
+                    AND t.status = 'built' AND b.package IS NOT NULL
+                    AND NOT EXISTS (SELECT 1 FROM candidate_deliveries d WHERE d.request_id = a.request_id)
+                ORDER BY b.seq
+            """, (fingerprint,))]
+
+    def fail_automatic_delivery(self, request_id: str, code: str) -> None:
+        with self._transaction() as db:
+            db.execute("UPDATE automatic_delivery_targets SET failure_code = ? WHERE request_id = ?",
+                       (code, request_id))
 
     def export_build(self, task_id: str) -> Path:
         """Materialize the retained built snapshot at a fixed trusted path."""

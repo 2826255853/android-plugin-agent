@@ -11,8 +11,8 @@ from uuid import uuid4
 
 import model_credentials
 from model_boundary import (
-    MAX_INPUT_BYTES, MAX_OUTPUT_BYTES, MOCK_MODEL, OPENAI_MODEL, RELAY_MODEL, Config, ModelBoundary, ModelError,
-    MockProvider, ProviderReply, Request, Usage,
+    MAX_INPUT_BYTES, MAX_OUTPUT_BYTES, MAX_OUTPUT_TOKENS, MOCK_MODEL, OPENAI_MODEL, RELAY_MODEL, Config,
+    ModelBoundary, ModelError, MockProvider, ProviderReply, Request, Usage,
 )
 from openai_model import MAX_RESPONSE_BYTES, OpenAIProvider, invoke_openai
 from relay_model import RelayProvider
@@ -61,7 +61,7 @@ class ModelChecks(unittest.TestCase):
         boundary = ModelBoundary(Config("mock", MOCK_MODEL, 1), provider)
         self.verify_error("MODEL_BUDGET_EXHAUSTED", lambda: boundary.call(query))
         self.verify_error("MODEL_INPUT_TOO_LARGE", lambda: boundary.call(replace(query, input_text="x" * (MAX_INPUT_BYTES + 1))))
-        for invalid in (replace(query, timeout_seconds=float("inf")), replace(query, output_tokens=1025),
+        for invalid in (replace(query, timeout_seconds=float("inf")), replace(query, output_tokens=MAX_OUTPUT_TOKENS + 1),
                         replace(query, prompt_version="arbitrary"), replace(query, version=True)):
             self.verify_error("MODEL_CONFIG_INVALID", lambda: boundary.call(invalid))
         self.verify_error("MODEL_CONFIG_INVALID", lambda: Config("openai", "gpt-4o-mini", 1))
@@ -235,11 +235,17 @@ class ModelChecks(unittest.TestCase):
         after = {**before, "quota": {**before["quota"], "used": 0.00004}, "usage": {"total": {
             **before["usage"]["total"], "input_tokens": 12, "output_tokens": 8, "requests": 1,
         }}}
-        for mode, count, audit, expected, charge, exact in (
-            ("unrestricted", 12, after, "MODEL_CONFIG_INVALID", 0, True),
-            ("quota_limited", 4097, after, "MODEL_INPUT_TOO_LARGE", 0, True),
-            ("quota_limited", 12, before, None, 240_000, False),
-            ("quota_limited", 12, after, None, 40_000, True),
+        unrestricted = {"mode": "unrestricted", "isValid": True}
+        low_quota = {**before, "quota": {**before["quota"], "remaining": 0.01}}
+        for initial, count, audit, expected, charge, exact in (
+            (unrestricted, 12, None, None, 240_000, False),
+            ({**unrestricted, "isValid": False}, 12, None, "MODEL_CONFIG_INVALID", 0, True),
+            ({**unrestricted, "mode": "unknown"}, 12, None, "MODEL_CONFIG_INVALID", 0, True),
+            (low_quota, 12, None, "MODEL_BUDGET_EXHAUSTED", 0, True),
+            (before, 4097, None, "MODEL_INPUT_TOO_LARGE", 0, True),
+            (before, 12, before, None, 240_000, False),
+            (before, 12, after, None, 40_000, True),
+            (before, 12, unrestricted, None, 240_000, False),
         ):
             endpoints = []
 
@@ -250,7 +256,7 @@ class ModelChecks(unittest.TestCase):
                     return catalog
                 self.assertEqual(key, FICTIONAL_KEY)
                 if path == "/v1/usage":
-                    return {**before, "mode": mode} if endpoints.count(path) == 1 else audit
+                    return initial if endpoints.count(path) == 1 else audit
                 if path == "/v1/responses/input_tokens":
                     return {"input_tokens": count}
                 self.assertEqual(path, "/v1/responses")
@@ -259,7 +265,7 @@ class ModelChecks(unittest.TestCase):
                 self.assertNotIn("tools", payload)
                 return response
 
-            with self.subTest(mode=mode, count=count, charge=charge), \
+            with self.subTest(mode=initial["mode"], count=count, charge=charge), \
                     patch("relay_model.read_key", return_value=FICTIONAL_KEY), patch("relay_model._exchange", exchange):
                 boundary = ModelBoundary(Config("kakou", RELAY_MODEL, 50_000_000), RelayProvider())
                 result = boundary.call(query)
@@ -267,6 +273,7 @@ class ModelChecks(unittest.TestCase):
                 self.assertEqual(result.receipt.charged_nano_usd, charge)
                 self.assertEqual(result.receipt.exact_charge, exact)
                 self.assertEqual("/v1/responses" in endpoints, expected is None)
+                self.assertEqual(endpoints.count("/v1/usage"), 1 if audit is None else 2)
                 self.assertNotIn(FICTIONAL_KEY, repr(result))
 
     @unittest.skipUnless(os.name == "nt", "Windows Credential Manager required")

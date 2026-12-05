@@ -93,6 +93,19 @@ internal fun WorkshopChat(onOpenPlugins: () -> Unit, onDeveloperModeChange: (Boo
     val focus = LocalFocusManager.current
     val project = session.project
     var threadDraft by rememberSaveable(project?.id) { mutableStateOf("") }
+    var showCandidatesFor by rememberSaveable { mutableStateOf<String?>(null) }
+    var reviewCandidateKey by rememberSaveable { mutableStateOf<String?>(null) }
+    val discoveryLink = session.link?.takeIf { it.blockedReason == null }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(session, lifecycle, discoveryLink) {
+        if (discoveryLink != null) {
+            lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                session.pollCandidates(discoveryLink.endpoint.fingerprint)
+            }
+        }
+    }
+    val pending = session.pendingCandidates.entries.firstOrNull { it.key == project }
+        ?: session.pendingCandidates.entries.firstOrNull()
     val colors = MaterialTheme.colorScheme
     val openPairing = {
         focus.clearFocus()
@@ -153,6 +166,34 @@ internal fun WorkshopChat(onOpenPlugins: () -> Unit, onDeveloperModeChange: (Boo
                 },
                 action = { if (!showPairing) ConnectionBadge(session, openPairing) },
             )
+            if (!showPairing && discoveryLink != null && pending != null) {
+                val (offeredProject, candidate) = pending
+                Surface(
+                    modifier = Modifier.align(Alignment.CenterHorizontally).widthIn(max = 680.dp)
+                        .fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                    color = colors.primaryContainer,
+                    contentColor = colors.onPrimaryContainer,
+                    shape = RoundedCornerShape(16.dp),
+                ) {
+                    Row(
+                        Modifier.padding(start = 14.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("有新插件可安装", style = MaterialTheme.typography.titleSmall)
+                            Text("${offeredProject.name} · ${candidate.receipt.getString("pluginName")}",
+                                style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        }
+                        TextButton(enabled = !session.busy, onClick = {
+                            focus.clearFocus()
+                            session.reviewOfferedCandidate(offeredProject, candidate) {
+                                showCandidatesFor = offeredProject.id
+                                reviewCandidateKey = candidate.key
+                            }
+                        }) { Text("查看并安装") }
+                    }
+                }
+            }
             Box(
                 Modifier.fillMaxWidth().weight(1f),
                 contentAlignment = Alignment.TopCenter,
@@ -164,6 +205,10 @@ internal fun WorkshopChat(onOpenPlugins: () -> Unit, onDeveloperModeChange: (Boo
                             session, project, threadDraft,
                             onBodyChange = { threadDraft = it },
                             onSubmitted = { if (threadDraft == it) threadDraft = "" },
+                            onShowCandidates = {
+                                showCandidatesFor = project.id
+                                reviewCandidateKey = null
+                            },
                         )
                     }
                     else -> Column(Modifier.widthIn(max = 680.dp).fillMaxSize()) {
@@ -205,6 +250,18 @@ internal fun WorkshopChat(onOpenPlugins: () -> Unit, onDeveloperModeChange: (Boo
                     }
                 }
             }
+        }
+    }
+    if (!showPairing && project != null && showCandidatesFor == project.id) {
+        key(project.id, reviewCandidateKey) {
+            DesktopCandidatePanel(
+                session, canConnect = discoveryLink?.endpoint?.fingerprint == project.fingerprint,
+                initialReviewKey = reviewCandidateKey,
+                onDismiss = {
+                    showCandidatesFor = null
+                    reviewCandidateKey = null
+                },
+            )
         }
     }
     if (showNewProject) {
@@ -542,6 +599,7 @@ private fun WorkshopThread(
     body: String,
     onBodyChange: (String) -> Unit,
     onSubmitted: (String) -> Unit,
+    onShowCandidates: () -> Unit,
 ) {
     val focus = LocalFocusManager.current
     val developerMode = LocalDeveloperMode.current
@@ -551,7 +609,6 @@ private fun WorkshopThread(
     LaunchedEffect(newest) { if (newest != null) scroll.scrollToItem(0) }
     val matches = session.link?.endpoint?.fingerprint == project.fingerprint
     val canConnect = matches && session.link?.blockedReason == null
-    var showCandidates by rememberSaveable(project.id) { mutableStateOf(false) }
     val canRetry = canConnect && messages.any { it.delivery == Delivery.QUEUED || it.delivery == Delivery.RETRYABLE }
     val hasReceipts = messages.any { it.delivery == Delivery.RECEIVED }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -566,13 +623,10 @@ private fun WorkshopThread(
         connectionProblem(session, developerMode)?.let { WorkshopNotice(it) }
         session.notice?.let { WorkshopNotice(desktopFailureText(it, developerMode)) }
         session.dialogueNotice?.let { WorkshopNotice(desktopFailureText(it, developerMode)) }
-        TextButton(onClick = { showCandidates = true }, modifier = Modifier.padding(horizontal = 10.dp)) {
+        TextButton(onClick = onShowCandidates, modifier = Modifier.padding(horizontal = 10.dp)) {
             val active = session.candidates.count { it.pending }
             val label = if (developerMode) "候选包" else "插件包"
             Text(if (active == 0) label else "$label ($active)")
-        }
-        if (showCandidates) {
-            DesktopCandidatePanel(session, canConnect) { showCandidates = false }
         }
         if (canRetry || hasReceipts) {
             Row(

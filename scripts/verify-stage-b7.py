@@ -196,7 +196,7 @@ class StageB7Tests(unittest.TestCase):
             self.assertFalse(self.store.exists())
 
     def test_round_limit_is_persistent_and_needs_no_extra_call(self):
-        empty = json.dumps(mock_draft(BODY))
+        empty = json.dumps({**mock_draft(BODY), "question": "What would you like the plugin to do?"})
         provider = Provider(lambda *_: ProviderReply(empty, Usage(24, 12)))
         path = self.home / "inbox.sqlite3"
         with closing(sqlite3.connect(path)) as db:
