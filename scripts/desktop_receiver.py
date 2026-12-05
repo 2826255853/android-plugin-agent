@@ -28,6 +28,7 @@ from time import monotonic
 from uuid import uuid4
 
 import delivery_protocol
+import account_plugin_sync as plugin_sync
 from message_protocol import (
     CREDENTIAL, DEVICE_ID, MAX_REQUEST_BYTES, RETRY_WINDOW_SECONDS, SCHEMA_VERSION,
     UUID, ProtocolError, parse_json, validate_envelope,
@@ -79,6 +80,7 @@ HTTP_ERRORS = {
     "INVALID_CURSOR": 409, "EVENT_ID_CONFLICT": 409, "EVENT_SEQUENCE_CONFLICT": 409,
     "STALE_EVENT": 409, "EXPIRED_EVENT": 409, "SPEC_MISMATCH": 409, "INVALID_STATE": 409,
 }
+PLUGIN_SYNC_HTTP_ERRORS = {"PLUGIN_SYNC_CONFLICT": 409, "PLUGIN_SYNC_LIMIT": 409, "PLUGIN_SYNC_PACKAGE_INVALID": 422}
 
 
 def now() -> datetime:
@@ -164,6 +166,7 @@ class Receiver:
                 salt BLOB NOT NULL, password_hash BLOB NOT NULL, iterations INTEGER NOT NULL,
                 created_at TEXT NOT NULL
             )""")
+        self.plugin_sync = plugin_sync.AccountPluginSync(self.database)
 
     def authenticate_account(self, request: dict) -> dict:
         username = request["username"].lower()
@@ -462,6 +465,16 @@ class Receiver:
             if date(record["credentialExpiresAt"]) <= now():
                 raise ProtocolError("PAIRING_EXPIRED")
 
+    def plugin_sync_account(self, token: str, credential_id: str) -> str:
+        # Called while holding the receiver and database locks, including at commit.
+        record = self._paired_credential(token, credential_id)
+        if date(record["credentialExpiresAt"]) <= now():
+            raise ProtocolError("PAIRING_EXPIRED")
+        row = self.database.execute("SELECT username, salt FROM local_account WHERE id = 1").fetchone()
+        if row is None or record.get("accountUsername") != row["username"]:
+            raise ProtocolError("PAIRING_REQUIRED")
+        return hashlib.sha256(b"account-plugin-sync-v1\0" + row["salt"]).hexdigest()
+
     def delivery_request(self, request: dict, token: str, credential_id: str) -> tuple[dict, bytes | None]:
         with self.lock:
             record = self._paired_credential(token, credential_id)
@@ -632,17 +645,18 @@ class ReceiverHandler(BaseHTTPRequestHandler):
         # BaseHTTPRequestHandler would log the untrusted request line and remote address.
         pass
 
-    def read_request_body(self) -> bytes:
+    def read_request_body(self, *, max_bytes: int = MAX_REQUEST_BYTES,
+                          content_type: str = r'application/json(?:;\s*charset=(?:utf-8|"utf-8"))?') -> bytes:
         lengths = self.headers.get_all("Content-Length", [])
         if (self.headers.get_all("Transfer-Encoding") or len(lengths) != 1
                 or not re.fullmatch(r"[0-9]{1,10}", lengths[0])):
             raise ProtocolError("INVALID_REQUEST")
         length = int(lengths[0])
-        if length > MAX_REQUEST_BYTES:
+        if length > max_bytes:
             raise ProtocolError("PAYLOAD_TOO_LARGE")
         content_types = self.headers.get_all("Content-Type", [])
         if (len(content_types) != 1 or not re.fullmatch(
-            r'application/json(?:;\s*charset=(?:utf-8|"utf-8"))?', content_types[0], re.IGNORECASE
+            content_type, content_types[0], re.IGNORECASE
         ) or self.headers.get_all("Content-Encoding")):
             raise ProtocolError("INVALID_REQUEST")
         body = self.rfile.read(length)
@@ -652,6 +666,9 @@ class ReceiverHandler(BaseHTTPRequestHandler):
         return body
 
     def do_POST(self) -> None:
+        if self.path.startswith(plugin_sync.PATH + "/"):
+            self.handle_plugin_sync()
+            return
         delivery_operation = DELIVERY_ROUTES.get(self.path)
         if delivery_operation is not None:
             self.handle_delivery(delivery_operation)
@@ -718,6 +735,9 @@ class ReceiverHandler(BaseHTTPRequestHandler):
         self.respond(status, payload)
 
     def do_GET(self) -> None:
+        if self.path == plugin_sync.PATH or self.path.startswith(plugin_sync.PATH + "/"):
+            self.handle_plugin_sync()
+            return
         segment = re.fullmatch(rf"{HOST_UPDATE_PATH}/([a-f0-9]{{64}})/([0-9]{{1,8}})", self.path)
         if self.path != HOST_UPDATE_PATH and segment is None:
             self.send_error(404)
@@ -743,6 +763,49 @@ class ReceiverHandler(BaseHTTPRequestHandler):
             "Content-Range": f"bytes {start}-{start + len(body) - 1}/{len(update.apk)}",
             "ETag": f'"{segment[1]}"',
         })
+
+    def handle_plugin_sync(self) -> None:
+        receiver = self.server.receiver
+        locks = receiver.message_store.database_lock
+        entry = re.fullmatch(rf"{plugin_sync.PATH}/({plugin_sync.PLUGIN_ID})/([0-9]{{1,18}})", self.path)
+        mutation = re.fullmatch(rf"{plugin_sync.PATH}/({plugin_sync.PLUGIN_ID})/([0-9]{{1,18}})/(install|rollback|remove)", self.path)
+        try:
+            token, credential_id = self.bearer_token(), self.credential_id()
+            with receiver.lock, locks:
+                account_id = receiver.plugin_sync_account(token, credential_id)
+                if self.command == "GET" and self.path == plugin_sync.PATH:
+                    catalog = receiver.plugin_sync.catalog(account_id)
+                elif self.command == "GET" and entry is not None and len(entry[1]) <= 128:
+                    package = receiver.plugin_sync.download(account_id, entry[1], int(entry[2]))
+                elif self.command != "POST" or mutation is None or len(mutation[1]) > 128:
+                    raise ProtocolError("INVALID_REQUEST")
+            if self.command == "GET":
+                if entry is None:
+                    self.respond(200, catalog)
+                else:
+                    self.respond_body(200, package, "application/octet-stream")
+                return
+
+            plugin_id, revision, action = mutation.groups()
+            removing = action == "remove"
+            body = self.read_request_body(
+                max_bytes=0 if removing else plugin_sync.MAX_SYNC_BYTES,
+                content_type="application/octet-stream",
+            )
+            package = None if removing else body
+            metadata = receiver.plugin_sync.validate_upload(plugin_id, package) if package is not None else None
+            with receiver.lock, locks:
+                if receiver.plugin_sync_account(token, credential_id) != account_id:
+                    raise ProtocolError("AUTH_REQUIRED")
+                result = receiver.plugin_sync.change(account_id, plugin_id, int(revision), action, package, metadata)
+            self.respond(200, result)
+        except ProtocolError as error:
+            status = PLUGIN_SYNC_HTTP_ERRORS.get(error.code, HTTP_ERRORS.get(error.code, 400))
+            self.respond(status, {"error": {"code": error.code, "retryable": error.code == "INTERNAL_ERROR"}})
+        except (TimeoutError, ConnectionError, ssl.SSLError):
+            return
+        except (OSError, sqlite3.Error):
+            self.failure(None, "INTERNAL_ERROR", None)
 
     def bearer_token(self) -> str:
         authorization = self.headers.get_all("Authorization", [])

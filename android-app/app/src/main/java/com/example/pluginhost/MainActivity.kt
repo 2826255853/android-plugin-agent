@@ -45,11 +45,17 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.webkit.ServiceWorkerControllerCompat
 import androidx.webkit.WebViewAssetLoader
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import androidx.webkit.WebStorageCompat
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import java.util.concurrent.Executors
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -67,6 +73,7 @@ class MainActivity : ComponentActivity() {
     private var grantedPluginCapabilities by mutableStateOf<Set<String>>(emptySet())
     private var pluginAccessSession = PluginAccessSession()
     private val pluginStore by lazy { LocalPluginStore.applicationStore(this) }
+    private val pluginSync by lazy { AccountPluginSync(applicationContext, pluginStore) }
     private val pluginDataStore by lazy { PluginDataStore(this) }
     private val pluginBridges = WeakHashMap<WebView, InstalledPluginBridge>()
     private val io = Executors.newSingleThreadExecutor()
@@ -116,6 +123,8 @@ class MainActivity : ComponentActivity() {
                 var rollbackTarget by remember { mutableStateOf<LocalPluginStore.Installed?>(null) }
                 var activePlugin by remember { mutableStateOf<LocalPluginStore.Installed?>(null) }
                 var removeTarget by remember { mutableStateOf<LocalPluginStore.Installed?>(null) }
+                var syncStatus by remember { mutableStateOf("") }
+                var applyingSync by remember { mutableStateOf(false) }
                 var deletePluginData by remember { mutableStateOf(false) }
                 var page by rememberSaveable { mutableStateOf(HostPage.Chat) }
                 val screenState = rememberSaveableStateHolder()
@@ -192,6 +201,36 @@ class MainActivity : ComponentActivity() {
                                 installed.clear()
                                 installed.addAll(records)
                             }
+                        }
+                    }
+                }
+                LaunchedEffect(Unit) {
+                    lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                        while (true) {
+                            syncStatus = withContext(Dispatchers.IO) {
+                                pluginSync.reconcile { id, change ->
+                                    withContext(Dispatchers.Main) applyOnMain@ {
+                                        if (activePlugin?.id == id || packageBusy || candidate != null ||
+                                            rollbackTarget != null || removeTarget != null
+                                        ) return@applyOnMain false
+                                        applyingSync = true
+                                        try {
+                                            withContext(NonCancellable) {
+                                                val records = withContext(Dispatchers.IO) {
+                                                    change()
+                                                    pluginStore.syncInventory()
+                                                }
+                                                installed.clear()
+                                                installed.addAll(records)
+                                            }
+                                            true
+                                        } finally {
+                                            applyingSync = false
+                                        }
+                                    }
+                                }
+                            }
+                            delay(5_000)
                         }
                     }
                 }
@@ -278,7 +317,8 @@ class MainActivity : ComponentActivity() {
                     WorkshopPlugins(
                         installed = installed,
                         status = packageStatus + packageError?.let { pluginImportError(it, developerMode) }.orEmpty(),
-                        busy = packageBusy,
+                        syncStatus = syncStatus,
+                        busy = packageBusy || applyingSync,
                         onBack = { page = HostPage.Chat },
                         onCreate = { page = HostPage.Source },
                         onImport = {
@@ -427,6 +467,7 @@ class MainActivity : ComponentActivity() {
                                 } else {
                                     "将移除 ${plugin.name} 及可恢复的旧版本。默认保留插件数据，重新安装后可继续使用。"
                                 })
+                                Text("已同步的插件移除后，也会从同账号设备的插件列表中移除。")
                                 Row(
                                     modifier = Modifier.fillMaxWidth().toggleable(
                                         value = deletePluginData,

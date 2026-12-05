@@ -29,6 +29,7 @@ import androidx.compose.ui.unit.dp
 internal fun WorkshopPlugins(
     installed: List<LocalPluginStore.Installed>,
     status: String,
+    syncStatus: String,
     busy: Boolean,
     onBack: () -> Unit,
     onCreate: () -> Unit,
@@ -53,6 +54,9 @@ internal fun WorkshopPlugins(
                 Button(onClick = onCreate, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
                     Text("从空白创建")
                 }
+            }
+            if (syncStatus.isNotEmpty()) item {
+                Text(syncStatus, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
             }
             if (status.isNotEmpty()) item {
                 Surface(color = colors.secondaryContainer, shape = RoundedCornerShape(14.dp)) {

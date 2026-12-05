@@ -7,6 +7,7 @@ import android.util.JsonReader
 import android.util.JsonToken
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.RandomAccessFile
@@ -14,12 +15,15 @@ import java.io.StringReader
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.zip.CRC32
+import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
+import java.util.zip.ZipOutputStream
 
 /** Validates complete packages before writing any content beneath the private plugin store. */
 internal class LocalPluginStore(context: Context) {
     private val root = File(context.filesDir, "plugins").apply { mkdirs() }
     private val prefs = context.getSharedPreferences("installed_plugins", Context.MODE_PRIVATE)
+    private var inventory: List<Installed>? = null
 
     init { recoverInterruptedInstall() }
 
@@ -32,6 +36,7 @@ internal class LocalPluginStore(context: Context) {
         val resources: List<String>,
         val capabilities: Set<String>,
         val dataModel: JSONObject,
+        val manifestSha256: String,
         val rollbackVersion: String? = null,
     )
     class ImportFailure(val code: String) : Exception(code)
@@ -49,7 +54,52 @@ internal class LocalPluginStore(context: Context) {
             .mapNotNull { readInstalled(it)?.withRollbackVersion() }.sortedBy { it.id }
         val json = indexJson(records)
         if (prefs.getString("items", "[]") != json) prefs.edit().putString("items", json).commit()
+        inventory = records
         return records
+    }
+
+    @Synchronized
+    fun syncInventory(): List<Installed> = inventory ?: list()
+
+    @Synchronized
+    fun syncArchive(expected: Installed): ByteArray {
+        val current = syncInventory().firstOrNull { it.id == expected.id }
+        if (current?.manifestSha256 != expected.manifestSha256) fail("INSTALLATION_CHANGED")
+        val bytes = ByteArrayOutputStream()
+        ZipOutputStream(bytes).use { archive ->
+            for (path in listOf("manifest.json") + current.resources) {
+                val content = File(current.directory, path).readBytes()
+                archive.putNextEntry(ZipEntry(path).apply {
+                    method = ZipEntry.STORED
+                    size = content.size.toLong()
+                    crc = CRC32().apply { update(content) }.value
+                })
+                archive.write(content)
+                archive.closeEntry()
+            }
+        }
+        return bytes.toByteArray()
+    }
+
+    @Synchronized
+    fun installSynced(file: File, expected: SyncedPlugin, previousManifestSha: String?) {
+        val records = list()
+        val current = records.firstOrNull { it.id == expected.id }
+        if (current?.manifestSha256 != previousManifestSha) fail("INSTALLATION_CHANGED")
+        if (file.length() > MAX_SYNC_BYTES) fail("PACKAGE_LIMIT_EXCEEDED")
+        val pkg = inspectPackage(file)
+        if (pkg.id != expected.id || pkg.version != expected.version || pkg.manifestSha256 != expected.manifestSha256) {
+            fail("PACKAGE_CORRUPT")
+        }
+        installPackage(file, pkg, current, records, synced = true)
+    }
+
+    @Synchronized
+    fun removeSynced(expected: Installed) {
+        if (syncInventory().firstOrNull { it.id == expected.id }?.manifestSha256 != expected.manifestSha256) {
+            fail("INSTALLATION_CHANGED")
+        }
+        if (!remove(expected.id)) fail("PACKAGE_CORRUPT")
     }
 
     @Synchronized
@@ -76,7 +126,7 @@ internal class LocalPluginStore(context: Context) {
             // Validation only. The caller must obtain explicit update confirmation before install().
             return Installed(
                 parsed.id, parsed.name, parsed.version, incoming, parsed.entry, parsed.resources,
-                parsed.capabilities, parsed.model,
+                parsed.capabilities, parsed.model, parsed.manifestSha256,
             ).also {
                 incoming.deleteOnExit()
                 pending[incoming.name] = PendingImport(parsed, previous?.version)
@@ -127,7 +177,7 @@ internal class LocalPluginStore(context: Context) {
         }
         val records = list()
         val current = records.firstOrNull { it.id == pkg.id }
-        installPackage(file, pkg, current, records, delivery, checkValidity)
+        installPackage(file, pkg, current, records, delivery, checkValidity = checkValidity)
     }
 
     private fun checkUpdate(current: Installed?, pkg: Package) {
@@ -142,9 +192,14 @@ internal class LocalPluginStore(context: Context) {
         current: Installed?,
         records: List<Installed>,
         delivery: DeliveryInstall? = null,
+        synced: Boolean = false,
         checkValidity: () -> Unit = {},
     ): Installed {
-        checkUpdate(current, pkg)
+        if (synced && current != null && compareVersions(pkg.version, current.version) <= 0) {
+            if (!canRollbackModel(pkg.model, current.dataModel)) fail("DATA_MODEL_INCOMPATIBLE")
+        } else {
+            checkUpdate(current, pkg)
+        }
         return switchInstall(pkg.id, current, records, delivery, checkValidity) { stage ->
             ZipFile(file).use { zip ->
                 for (entry in pkg.entries) {
@@ -156,7 +211,8 @@ internal class LocalPluginStore(context: Context) {
                     }
                 }
             }
-            if (current != null && canRollbackModel(current.dataModel, pkg.model)) {
+            if (current != null && compareVersions(current.version, pkg.version) < 0 &&
+                canRollbackModel(current.dataModel, pkg.model)) {
                 copyResources(current, File(stage, PREVIOUS))
             }
         }
@@ -240,6 +296,7 @@ internal class LocalPluginStore(context: Context) {
             }
             File(target, DELIVERY_MARKER).delete()
             backup.deleteRecursively()
+            inventory = null
             return installed
         } catch (e: Exception) {
             if (switched && !target.renameTo(stage)) target.deleteRecursively()
@@ -269,6 +326,7 @@ internal class LocalPluginStore(context: Context) {
         }
         if (!prefs.edit().putString("items", json.toString()).commit()) {
             removed.renameTo(installed.directory)
+            inventory = null
             return false
         }
         removed.deleteRecursively()
@@ -278,7 +336,8 @@ internal class LocalPluginStore(context: Context) {
     private fun readInstalled(directory: File, expectedId: String = directory.name): Installed? = runCatching {
         val manifestFile = File(directory, "manifest.json")
         require(manifestFile.isFile && manifestFile.length() <= MAX_MANIFEST_BYTES)
-        val manifest = parseStrictManifest(manifestFile.readBytes())
+        val rawManifest = manifestFile.readBytes()
+        val manifest = parseStrictManifest(rawManifest)
         require(manifest.optInt("manifestVersion") == 1)
         validateManifest(manifest)
         val id = manifest.getString("id")
@@ -317,7 +376,7 @@ internal class LocalPluginStore(context: Context) {
         }
         Installed(
             id, manifest.getString("name"), manifest.getString("version"), directory, entry,
-            declared.keys.toList(), capabilities, dataModel,
+            declared.keys.toList(), capabilities, dataModel, MessageProtocol.sha256Hex(rawManifest),
         )
     }.getOrNull()
 
@@ -634,6 +693,7 @@ internal class LocalPluginStore(context: Context) {
         const val MAX_RESOURCE_BYTES = 2L * 1024 * 1024
         const val MAX_MANIFEST_BYTES = 256L * 1024
         const val MAX_TOTAL_BYTES = 20L * 1024 * 1024
+        const val MAX_SYNC_BYTES = MAX_TOTAL_BYTES + 1024 * 1024
         const val MAX_ENTRIES = 128
         const val MAX_RATIO = 100L
         private const val EOCD = 0x06054b50L

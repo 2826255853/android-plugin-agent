@@ -416,9 +416,10 @@ def _zip_metadata(blob: bytes) -> None:
     require(position == eocd, "PACKAGE_CORRUPT")
 
 
-def validate_package(blob: bytes, expected_plugin_id: str | None = None) -> dict[str, Any]:
+def validate_package(blob: bytes, expected_plugin_id: str | None = None, *,
+                     max_zip_bytes: int = MAX_ZIP_BYTES) -> dict[str, Any]:
     require(type(blob) is bytes, "PACKAGE_CORRUPT")
-    require(len(blob) <= MAX_ZIP_BYTES, "PACKAGE_LIMIT_EXCEEDED")
+    require(len(blob) <= max_zip_bytes, "PACKAGE_LIMIT_EXCEEDED")
     try:
         _zip_metadata(blob)
         with zipfile.ZipFile(io.BytesIO(blob)) as archive:

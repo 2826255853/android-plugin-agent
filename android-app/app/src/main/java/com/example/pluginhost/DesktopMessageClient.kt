@@ -94,6 +94,47 @@ internal const val MESSAGE_RETRY_WINDOW_MS = 24 * 60 * 60 * 1000L
 internal class DesktopMessageClient {
     fun verifyServer(endpoint: DesktopEndpoint) = withPinnedConnection(endpoint) { }
 
+    fun pluginCatalog(pairing: DesktopPairing): JSONObject =
+        JSONObject(pluginSyncRequest(pairing, PLUGIN_SYNC_PATH).json())
+
+    fun changeSyncedPlugin(
+        pairing: DesktopPairing,
+        id: String,
+        revision: Long,
+        action: String,
+        archive: ByteArray,
+    ): JSONObject = JSONObject(pluginSyncRequest(pairing, "$PLUGIN_SYNC_PATH/$id/$revision/$action", archive).json())
+
+    fun downloadSyncedPlugin(pairing: DesktopPairing, plugin: SyncedPlugin): ByteArray {
+        val wire = pluginSyncRequest(pairing, "$PLUGIN_SYNC_PATH/${plugin.id}/${plugin.revision}") { headers ->
+            if (headers["content-type"] != "application/octet-stream" ||
+                headers["content-length"]?.toIntOrNull() != plugin.sizeBytes
+            ) invalidResponse()
+            plugin.sizeBytes
+        }
+        if (MessageProtocol.sha256Hex(wire.bytes) != plugin.packageSha256) throw DesktopFailure("PLUGIN_SYNC_PACKAGE_INVALID")
+        return wire.bytes
+    }
+
+    private fun pluginSyncRequest(
+        pairing: DesktopPairing,
+        path: String,
+        body: ByteArray? = null,
+        binaryLength: ((Map<String, String>) -> Int)? = null,
+    ): WireResponse {
+        val credential = pairing.credential ?: throw DesktopFailure("PAIRING_REQUIRED")
+        val wire = wireRequest(
+            pairing.link.endpoint, path, body, credential.token, credential.id, 15_000, binaryLength,
+            bodyType = "application/octet-stream", binaryStatus = 200,
+        )
+        if (wire.status == 404) throw DesktopFailure("PLUGIN_SYNC_UNAVAILABLE")
+        if (wire.status != 200) {
+            val error = JSONObject(wire.json()).getJSONObject("error")
+            throw DesktopFailure(error.getString("code"), retryable = error.optBoolean("retryable"))
+        }
+        return wire
+    }
+
     fun hostUpdate(pairing: DesktopPairing): HostUpdate? {
         val wire = hostUpdateRequest(pairing, "/v1/host-update")
         if (wire.status == 404 || wire.status == 501) return null
@@ -472,12 +513,14 @@ internal class DesktopMessageClient {
         credentialId: String?,
         responseTimeout: Int,
         segmentLength: ((Map<String, String>) -> Int)?,
+        bodyType: String = "application/json",
+        binaryStatus: Int = 206,
     ): WireResponse {
         val method = if (body == null) "GET" else "POST"
         return withPinnedConnection(endpoint) { tls ->
             val headers = buildString {
                 append("$method $path HTTP/1.1\r\nHost: ${endpoint.host}:${endpoint.port}\r\nConnection: close\r\n")
-                if (body != null) append("Content-Type: application/json\r\nContent-Length: ${body.size}\r\n")
+                if (body != null) append("Content-Type: $bodyType\r\nContent-Length: ${body.size}\r\n")
                 if (token != null) append("Authorization: Bearer $token\r\n")
                 if (credentialId != null) append("X-Credential-Id: $credentialId\r\n")
                 append("\r\n")
@@ -490,7 +533,7 @@ internal class DesktopMessageClient {
             val input = DataInputStream(BufferedInputStream(tls.inputStream))
             val first = input.readUnsignedByte()
             tls.soTimeout = 5_000
-            readResponse(input, first, segmentLength)
+            readResponse(input, first, segmentLength, binaryStatus)
         }
     }
 
@@ -529,6 +572,7 @@ internal class DesktopMessageClient {
         input: DataInputStream,
         first: Int,
         segmentLength: ((Map<String, String>) -> Int)?,
+        binaryStatus: Int,
     ): WireResponse {
         val statusLine = readLine(input, first)
         val status = Regex("HTTP/1\\.[01] ([1-5][0-9]{2})(?: .*)?")
@@ -538,7 +582,9 @@ internal class DesktopMessageClient {
             val line = readLine(input)
             if (line.isEmpty()) {
                 if ("transfer-encoding" in headers || "content-encoding" in headers) invalidResponse()
-                val length = if (status == 206) {
+                val binary = status == binaryStatus && segmentLength != null
+                if (!binary && status == 206) invalidResponse()
+                val length = if (binary) {
                     segmentLength?.invoke(headers) ?: invalidResponse()
                 } else {
                     if (headers["content-type"]?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT) != "application/json") {
@@ -549,7 +595,7 @@ internal class DesktopMessageClient {
                 }
                 val bytes = ByteArray(length)
                 input.readFully(bytes)
-                if (status == 206 && input.read() != -1) invalidResponse()
+                if (binary && input.read() != -1) invalidResponse()
                 return WireResponse(status, headers, bytes)
             }
             val name = line.substringBefore(':').lowercase(Locale.ROOT)
