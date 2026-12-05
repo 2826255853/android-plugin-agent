@@ -13,6 +13,7 @@ import android.view.inputmethod.EditorInfo
 import android.widget.EditText
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -31,6 +32,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -40,6 +42,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -53,6 +56,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
 @Composable
@@ -437,16 +443,35 @@ internal fun DesktopPairingForm(session: DesktopConversationSession, modifier: M
     var register by rememberSaveable { mutableStateOf(false) }
     var scanFailed by rememberSaveable { mutableStateOf(false) }
     var cameraDenied by rememberSaveable { mutableStateOf(false) }
+    var readingQrImage by remember { mutableStateOf(false) }
+    val busy = session.busy || readingQrImage
+    val scope = rememberCoroutineScope()
     val focus = LocalFocusManager.current
     val colors = MaterialTheme.colorScheme
-    val scanner = rememberLauncherForActivityResult(ScanContract()) { result ->
-        val contents = result.contents ?: return@rememberLauncherForActivityResult
-        val scanned = DesktopEndpoint.fromConnectionQr(contents)
-        if (scanned == null) {
-            scanFailed = true
-        } else {
+
+    fun applyConnectionQr(contents: String?) {
+        val scanned = contents?.let { DesktopEndpoint.fromConnectionQr(it) }
+        scanFailed = scanned == null
+        if (scanned != null) {
             address = scanned.address
             fingerprint = scanned.fingerprint
+        }
+    }
+
+    val scanner = rememberLauncherForActivityResult(ScanContract()) { result ->
+        result.contents?.let(::applyConnectionQr)
+    }
+    val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) {
+            readingQrImage = true
+            scope.launch {
+                try {
+                    val contents = withContext(Dispatchers.IO) { readConnectionQrImage(context.contentResolver, uri) }
+                    applyConnectionQr(contents)
+                } finally {
+                    readingQrImage = false
+                }
+            }
         }
     }
     val requestCamera = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -472,14 +497,23 @@ internal fun DesktopPairingForm(session: DesktopConversationSession, modifier: M
     ) {
         Text("电脑配对", style = MaterialTheme.typography.headlineSmall)
         Text(connectionText(session, developerMode))
-        Text("扫描电脑控制台显示的连接二维码，或手动填写地址和证书指纹。手机和电脑需接入同一局域网。")
-        Button(enabled = !session.busy, onClick = {
-            focus.clearFocus()
-            scanFailed = false
-            requestCamera.launch(Manifest.permission.CAMERA)
-        }) { Text("扫描连接二维码") }
-        if (scanFailed) Text("二维码无效，请扫描电脑控制台显示的连接二维码。", color = colors.error)
-        if (cameraDenied) Text("请在系统设置允许使用相机，或手动填写连接信息。", color = colors.error)
+        Text("可用相机或相册图片识别电脑控制台的连接二维码，也可手动填写连接信息。手机和电脑需接入同一局域网。")
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(enabled = !busy, onClick = {
+                focus.clearFocus()
+                scanFailed = false
+                requestCamera.launch(Manifest.permission.CAMERA)
+            }) { Text("扫描连接二维码") }
+            OutlinedButton(enabled = !busy, onClick = {
+                focus.clearFocus()
+                scanFailed = false
+                cameraDenied = false
+                imagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+            }) { Text("从相册选择") }
+        }
+        if (readingQrImage) Text("正在识别图片中的二维码。")
+        if (scanFailed) Text("未识别到有效的连接二维码，请使用电脑控制台显示的二维码。", color = colors.error)
+        if (cameraDenied) Text("请在系统设置允许使用相机，也可从相册选择或手动填写连接信息。", color = colors.error)
         session.device?.let {
             val label = if (developerMode) "本机设备 ID" else "手机核对编号"
             SelectionContainer { Text("$label ${it.id}", style = MaterialTheme.typography.bodySmall) }
@@ -490,11 +524,11 @@ internal fun DesktopPairingForm(session: DesktopConversationSession, modifier: M
             modifier = Modifier.fillMaxWidth(),
             label = { Text(if (developerMode) "电脑 HTTPS 地址" else "电脑连接地址") },
             singleLine = true,
-            enabled = !session.busy,
+            enabled = !busy,
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
         )
         if (session.link?.blockedReason == null && endpoint != null) {
-            TextButton(enabled = !session.busy && address.isNotBlank(), onClick = {
+            TextButton(enabled = !busy && address.isNotBlank(), onClick = {
                 focus.clearFocus()
                 session.updateAddress(address)
             }) {
@@ -507,9 +541,9 @@ internal fun DesktopPairingForm(session: DesktopConversationSession, modifier: M
             modifier = Modifier.fillMaxWidth(),
             label = { Text(if (developerMode) "证书 SHA-256 指纹" else "电脑证书指纹") },
             maxLines = 3,
-            enabled = !session.busy,
+            enabled = !busy,
         )
-        TextButton(enabled = !session.busy && address.isNotBlank() && fingerprint.isNotBlank(), onClick = {
+        TextButton(enabled = !busy && address.isNotBlank() && fingerprint.isNotBlank(), onClick = {
             focus.clearFocus()
             session.testConnection(address, fingerprint)
         }) { Text("测试局域网连接") }
@@ -539,7 +573,7 @@ internal fun DesktopPairingForm(session: DesktopConversationSession, modifier: M
                 it.setHintTextColor(colors.onSurfaceVariant.toArgb())
             },
         )
-        Button(enabled = !session.busy && session.device != null, onClick = {
+        Button(enabled = !busy && session.device != null, onClick = {
             val username = usernameInput.text.toString()
             val password = passwordInput.text.toString()
             usernameInput.text.clear()
