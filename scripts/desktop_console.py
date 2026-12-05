@@ -97,6 +97,7 @@ class DesktopConsole:
         self.port = tk.StringVar(value="8443")
         self.provider = tk.StringVar(value="mock")
         self.budget = tk.StringVar()
+        self.host_update_apk = tk.StringVar()
         self.endpoint = tk.StringVar(value="—")
         self.phone_endpoint = tk.StringVar(value="—")
         self.fingerprint = tk.StringVar(value="—")
@@ -244,6 +245,11 @@ class DesktopConsole:
         self.start_button = self.button(row, "启动服务", self.start, accent=True)
         self.stop_button = self.button(row, "停止", self.stop, receiver=True)
         row = self.bar(page)
+        self.connection_controls.extend((
+            self.field(row, "宿主更新 APK（可选）", self.host_update_apk, 48),
+            self.button(row, "选择 APK", self.choose_host_update),
+        ))
+        row = self.bar(page)
         self.copy_field(row, "电脑地址", self.endpoint, 25)
         self.copy_field(row, "Android 地址", self.phone_endpoint, 25)
         self.button(row, "显示连接二维码", self.show_connection_qr, receiver=True)
@@ -386,11 +392,19 @@ class DesktopConsole:
         except ValueError:
             self.feedback.set("项目预算须为整数，真实模型必须明确填写预算")
             return
-        self.submit("启动接收服务", lambda: self.start_receiver(bind, port, provider, budget), self.started)
+        apk = self.host_update_apk.get().strip()
+        self.submit("启动接收服务",
+                    lambda: self.start_receiver(bind, port, provider, budget, Path(apk) if apk else None),
+                    self.started)
 
-    def start_receiver(self, bind, port, provider, budget):
+    def choose_host_update(self):
+        apk = filedialog.askopenfilename(parent=self.root, filetypes=[("Android APK", "*.apk")])
+        if apk:
+            self.host_update_apk.set(apk)
+
+    def start_receiver(self, bind, port, provider, budget, host_update_apk):
         context = running_receiver(bind, port, model_provider=provider, model_budget_nano_usd=budget,
-                                   generation_task_store=self.task_store)
+                                   generation_task_store=self.task_store, host_update_apk=host_update_apk)
         self.server = context.__enter__()
         self.receiver_context = context
         return self.server.server_address, self.server.receiver.fingerprint
@@ -402,7 +416,9 @@ class DesktopConsole:
         self.phone_endpoint.set(f"https://{phone_host}:{port}")
         self.fingerprint.set(fingerprint)
         self.active = True
-        self.service_state.set(f"监听中  ·  {host}:{port}")
+        update = self.server.host_update
+        suffix = f"  ·  宿主更新 {update.metadata['versionName']}" if update is not None else ""
+        self.service_state.set(f"监听中  ·  {host}:{port}{suffix}")
 
     def show_connection_qr(self):
         if self.connection_qr_window is not None and self.connection_qr_window.winfo_exists():

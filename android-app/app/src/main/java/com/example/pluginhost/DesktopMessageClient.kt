@@ -94,6 +94,39 @@ internal const val MESSAGE_RETRY_WINDOW_MS = 24 * 60 * 60 * 1000L
 internal class DesktopMessageClient {
     fun verifyServer(endpoint: DesktopEndpoint) = withPinnedConnection(endpoint) { }
 
+    fun hostUpdate(pairing: DesktopPairing): HostUpdate? {
+        val wire = hostUpdateRequest(pairing, "/v1/host-update")
+        if (wire.status == 404 || wire.status == 501) return null
+        if (wire.status != 200) invalidResponse()
+        return HostUpdate.parse(wire.json())
+    }
+
+    fun hostUpdateSegment(pairing: DesktopPairing, update: HostUpdate, offset: Int): ByteArray {
+        val length = minOf(HOST_UPDATE_SEGMENT, update.sizeBytes - offset)
+        val wire = hostUpdateRequest(pairing, "/v1/host-update/${update.sha256}/$offset") { headers ->
+            if (headers["content-type"] != "application/octet-stream" ||
+                headers["content-length"]?.toIntOrNull() != length ||
+                headers["content-range"] != "bytes $offset-${offset + length - 1}/${update.sizeBytes}" ||
+                headers["etag"] != "\"${update.sha256}\""
+            ) invalidResponse()
+            length
+        }
+        if (wire.status == 404) throw DesktopFailure("HOST_UPDATE_CHANGED")
+        if (wire.status != 206) invalidResponse()
+        return wire.bytes
+    }
+
+    private fun hostUpdateRequest(
+        pairing: DesktopPairing,
+        path: String,
+        segmentLength: ((Map<String, String>) -> Int)? = null,
+    ): WireResponse {
+        val credential = pairing.credential ?: throw DesktopFailure("PAIRING_REQUIRED")
+        val wire = wireRequest(pairing.link.endpoint, path, null, credential.token, credential.id, 5_000, segmentLength)
+        if (wire.status in setOf(401, 403, 410)) throw DesktopFailure("PAIRING_REQUIRED")
+        return wire
+    }
+
     fun pair(endpoint: DesktopEndpoint, device: DesktopDevice, username: String, password: String, register: Boolean): DesktopCredential {
         val now = System.currentTimeMillis()
         val request = envelope("pair.request", messageTimestamp(now))
@@ -427,19 +460,31 @@ internal class DesktopMessageClient {
         credentialId: String? = null,
         responseTimeout: Int = 15_000,
         segmentLength: ((Map<String, String>) -> Int)? = null,
+    ): WireResponse = wireRequest(
+        endpoint, path, json.toByteArray(Charsets.UTF_8), token, credentialId, responseTimeout, segmentLength,
+    )
+
+    private fun wireRequest(
+        endpoint: DesktopEndpoint,
+        path: String,
+        body: ByteArray?,
+        token: String?,
+        credentialId: String?,
+        responseTimeout: Int,
+        segmentLength: ((Map<String, String>) -> Int)?,
     ): WireResponse {
-        val body = json.toByteArray(Charsets.UTF_8)
+        val method = if (body == null) "GET" else "POST"
         return withPinnedConnection(endpoint) { tls ->
             val headers = buildString {
-                append("POST $path HTTP/1.1\r\nHost: ${endpoint.host}:${endpoint.port}\r\n")
-                append("Content-Type: application/json\r\nContent-Length: ${body.size}\r\nConnection: close\r\n")
+                append("$method $path HTTP/1.1\r\nHost: ${endpoint.host}:${endpoint.port}\r\nConnection: close\r\n")
+                if (body != null) append("Content-Type: application/json\r\nContent-Length: ${body.size}\r\n")
                 if (token != null) append("Authorization: Bearer $token\r\n")
                 if (credentialId != null) append("X-Credential-Id: $credentialId\r\n")
                 append("\r\n")
             }
             val output = BufferedOutputStream(tls.outputStream)
             output.write(headers.toByteArray(Charsets.US_ASCII))
-            output.write(body)
+            if (body != null) output.write(body)
             output.flush()
             tls.soTimeout = responseTimeout
             val input = DataInputStream(BufferedInputStream(tls.inputStream))

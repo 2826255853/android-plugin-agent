@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import ipaddress
 import json
+import os
 import re
 import secrets
 import select
@@ -13,15 +14,16 @@ import socket
 import socketserver
 import sqlite3
 import ssl
+import subprocess
 import sys
 import threading
-import hashlib
 from collections import deque
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from time import monotonic
 from uuid import uuid4
 
@@ -60,6 +62,9 @@ DIALOGUE_ROUTES = {
     "/v1/dialogue/submit": "phone.",
 }
 DELIVERY_ROUTES = {f"/v1/delivery/{action}": f"delivery.{action}" for action in ("query", "lookup", "download")}
+HOST_UPDATE_PATH = "/v1/host-update"
+HOST_UPDATE_SEGMENT = 512 * 1024
+MAX_HOST_APK = 64 * 1024 * 1024
 DELIVERY_HTTP_ERRORS = {
     "DELIVERY_NOT_FOUND": 404, "REQUEST_ID_CONFLICT": 409, "DELIVERY_BINDING_MISMATCH": 409,
     "DELIVERY_EXPIRED": 410, "DELIVERY_REVOKED": 410, "DELIVERY_RANGE_INVALID": 416, "INTERNAL_ERROR": 500,
@@ -441,14 +446,26 @@ class Receiver:
             raise DeliveryError("DELIVERY_NOT_FOUND")
         return revoke_candidate(self.task_store, request, clock=now)
 
+    def _paired_credential(self, token: str, credential_id: str) -> dict:
+        record = self.devices.get(credential_id)
+        if record is None or not secrets.compare_digest(record["credentialDigest"], token_digest(token)):
+            raise ProtocolError("AUTH_REQUIRED")
+        if "revokedAt" in record:
+            raise ProtocolError("DEVICE_REVOKED")
+        if self.stopped:
+            raise ProtocolError("INTERNAL_ERROR")
+        return record
+
+    def check_host_update_pairing(self, token: str, credential_id: str) -> None:
+        with self.lock:
+            record = self._paired_credential(token, credential_id)
+            if date(record["credentialExpiresAt"]) <= now():
+                raise ProtocolError("PAIRING_EXPIRED")
+
     def delivery_request(self, request: dict, token: str, credential_id: str) -> tuple[dict, bytes | None]:
         with self.lock:
-            record = self.devices.get(credential_id)
-            if record is None or not secrets.compare_digest(record["credentialDigest"], token_digest(token)):
-                raise ProtocolError("AUTH_REQUIRED")
-            if "revokedAt" in record:
-                raise ProtocolError("DEVICE_REVOKED")
-            if self.stopped or self.task_store is None:
+            record = self._paired_credential(token, credential_id)
+            if self.task_store is None:
                 raise ProtocolError("INTERNAL_ERROR")
 
             expiry = date(record["credentialExpiresAt"])
@@ -489,13 +506,52 @@ class Receiver:
                 self.code = None
 
 
+class HostUpdateError(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class HostUpdate:
+    metadata: dict
+    apk: bytes
+
+    @classmethod
+    def load(cls, path: Path) -> HostUpdate:
+        sdk = Path(os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT")
+                   or Path(os.environ["LOCALAPPDATA"]) / "Android" / "Sdk")
+        tools = sorted((sdk / "build-tools").glob("*/aapt2.exe"), reverse=True)
+        if not tools:
+            raise HostUpdateError("找不到 Android SDK Build Tools 中的 aapt2.exe")
+        with path.open("rb") as source:
+            apk = source.read(MAX_HOST_APK + 1)
+        if not 0 < len(apk) <= MAX_HOST_APK:
+            raise HostUpdateError("宿主 APK 大小必须在 1 字节至 64 MiB 之间")
+        with TemporaryDirectory(prefix="workshop-host-update-") as directory:
+            snapshot = Path(directory) / "host.apk"
+            snapshot.write_bytes(apk)
+            result = subprocess.run([str(tools[0]), "dump", "badging", str(snapshot)],
+                                    capture_output=True, timeout=30)
+        identity = re.search(rb"(?m)^package: name='([A-Za-z0-9_.]+)' versionCode='([1-9][0-9]{0,9})' "
+                             rb"versionName='((?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8}))'"
+                             rb"(?![^\r\n]*\bsplit=)(?![^\r\n]*\bversionCodeMajor=)", result.stdout)
+        if result.returncode != 0 or identity is None:
+            raise HostUpdateError("请选择具有 X.Y.Z 版本号的完整 APK")
+        package, code, version = (value.decode("ascii") for value in identity.groups())
+        if int(code) > 2_100_000_000:
+            raise HostUpdateError("APK versionCode 超出范围")
+        return cls({"packageName": package, "versionName": version, "versionCode": int(code),
+                    "sizeBytes": len(apk), "sha256": hashlib.sha256(apk).hexdigest()}, apk)
+
+
 class ReceiverServer(socketserver.ThreadingMixIn, HTTPServer):
     allow_reuse_address = False
     request_queue_size = MAX_CONNECTIONS
 
-    def __init__(self, address: tuple[str, int], context: ssl.SSLContext, receiver: Receiver):
+    def __init__(self, address: tuple[str, int], context: ssl.SSLContext, receiver: Receiver,
+                 host_update: HostUpdate | None = None):
         self.context = context
         self.receiver = receiver
+        self.host_update = host_update
         self.connections: set[ssl.SSLSocket] = set()
         self.connections_lock = threading.Lock()
         super().__init__(address, ReceiverHandler)
@@ -660,6 +716,33 @@ class ReceiverHandler(BaseHTTPRequestHandler):
             self.failure(request_id, "INTERNAL_ERROR", message_id)
             return
         self.respond(status, payload)
+
+    def do_GET(self) -> None:
+        segment = re.fullmatch(rf"{HOST_UPDATE_PATH}/([a-f0-9]{{64}})/([0-9]{{1,8}})", self.path)
+        if self.path != HOST_UPDATE_PATH and segment is None:
+            self.send_error(404)
+            return
+        try:
+            self.server.receiver.check_host_update_pairing(self.bearer_token(), self.credential_id())
+        except ProtocolError as error:
+            self.failure(None, error.code, None)
+            return
+        update = self.server.host_update
+        if segment is None:
+            self.respond(200, {"update": update.metadata if update is not None else None})
+            return
+        if update is None or segment[1] != update.metadata["sha256"]:
+            self.send_error(404)
+            return
+        start = int(segment[2])
+        if start % HOST_UPDATE_SEGMENT or start >= len(update.apk):
+            self.send_error(416)
+            return
+        body = update.apk[start:start + HOST_UPDATE_SEGMENT]
+        self.respond_body(206, body, "application/octet-stream", {
+            "Content-Range": f"bytes {start}-{start + len(body) - 1}/{len(update.apk)}",
+            "ETag": f'"{segment[1]}"',
+        })
 
     def bearer_token(self) -> str:
         authorization = self.headers.get_all("Authorization", [])
@@ -851,7 +934,8 @@ def console(server: ReceiverServer) -> None:
 @contextmanager
 def running_receiver(bind: str, port: int, *, model_provider: str = DEFAULT_MODEL_CONFIG.provider,
                      model_budget_nano_usd: int | None = None, generation_task_store: Path = DEFAULT_TASK_STORE,
-                     generation_max_cost_micros: int = 1_000_000):
+                     generation_max_cost_micros: int = 1_000_000, host_update_apk: Path | None = None):
+    host_update = HostUpdate.load(host_update_apk) if host_update_apk is not None else None
     budget = DEFAULT_MODEL_CONFIG.budget_nano_usd if model_budget_nano_usd is None else model_budget_nano_usd
     config = Config(model_provider, MODELS[model_provider], budget)
     storage = ReceiverStorage()
@@ -868,7 +952,8 @@ def running_receiver(bind: str, port: int, *, model_provider: str = DEFAULT_MODE
             Receiver(storage, fingerprint, Inbox(database), model_config=config, provider=provider,
                      providers=providers,
                      task_store=TaskStore(generation_task_store, project_max_cost_micros=generation_max_cost_micros),
-                     task_max_cost_micros=generation_max_cost_micros)
+                     task_max_cost_micros=generation_max_cost_micros),
+            host_update,
         ) as server:
             server.receiver.dialogue.start()
             automatic_generation = AutomaticGeneration(
@@ -900,6 +985,7 @@ def main() -> int:
                         help="persistent confirmed-spec task ledger")
     parser.add_argument("--generation-max-cost-micros", type=int, default=1_000_000,
                         help="per-task generation budget in USD micros")
+    parser.add_argument("--host-update-apk", type=Path, help="offer this host APK to paired devices")
     args = parser.parse_args()
     if not 0 <= args.port <= 65535:
         parser.error("--port must be between 0 and 65535")
@@ -910,7 +996,8 @@ def main() -> int:
         with running_receiver(args.bind, args.port, model_provider=args.model_provider,
                               model_budget_nano_usd=args.model_budget_nano_usd,
                               generation_task_store=args.generation_task_store,
-                              generation_max_cost_micros=args.generation_max_cost_micros) as server:
+                              generation_max_cost_micros=args.generation_max_cost_micros,
+                              host_update_apk=args.host_update_apk) as server:
             try:
                 console(server)
             except KeyboardInterrupt:
@@ -921,7 +1008,9 @@ def main() -> int:
         print(f"receiver: {error.code}", file=sys.stderr)
     except StorageError as error:
         print(f"receiver: {error}", file=sys.stderr)
-    except (OSError, ValueError, sqlite3.Error):
+    except HostUpdateError as error:
+        print(f"receiver: {error}", file=sys.stderr)
+    except (OSError, ValueError, sqlite3.Error, subprocess.TimeoutExpired):
         print("receiver: STARTUP_FAILED", file=sys.stderr)
     return 1
 

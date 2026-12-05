@@ -87,6 +87,7 @@ internal fun WorkshopChat(onOpenPlugins: () -> Unit, onDeveloperModeChange: (Boo
     var showPairing by rememberSaveable { mutableStateOf(false) }
     var showNewProject by rememberSaveable { mutableStateOf(false) }
     var showSettings by rememberSaveable { mutableStateOf(false) }
+    var showHostUpdate by rememberSaveable { mutableStateOf(false) }
     var deleteProjectTarget by remember { mutableStateOf<DesktopProject?>(null) }
     var showModelPicker by rememberSaveable { mutableStateOf(false) }
     val context = LocalContext.current
@@ -324,23 +325,30 @@ internal fun WorkshopChat(onOpenPlugins: () -> Unit, onDeveloperModeChange: (Boo
             onDismissRequest = { showSettings = false },
             title = { Text("设置") },
             text = {
-                Row(
-                    Modifier.fillMaxWidth()
-                        .toggleable(developerMode, role = Role.Switch, onValueChange = onDeveloperModeChange)
-                        .padding(vertical = 8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text("开发者模式", style = MaterialTheme.typography.titleMedium)
-                        Text("显示技术详情和调试入口。", color = colors.onSurfaceVariant)
+                Column {
+                    Row(
+                        Modifier.fillMaxWidth()
+                            .toggleable(developerMode, role = Role.Switch, onValueChange = onDeveloperModeChange)
+                            .padding(vertical = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text("开发者模式", style = MaterialTheme.typography.titleMedium)
+                            Text("显示技术详情和调试入口。", color = colors.onSurfaceVariant)
+                        }
+                        Switch(checked = developerMode, onCheckedChange = null)
                     }
-                    Switch(checked = developerMode, onCheckedChange = null)
+                    TextButton(onClick = {
+                        showSettings = false
+                        showHostUpdate = true
+                    }) { Text("应用更新") }
                 }
             },
             confirmButton = { TextButton(onClick = { showSettings = false }) { Text("完成") } },
         )
     }
+    if (showHostUpdate) WorkshopHostUpdate { showHostUpdate = false }
 }
 
 @Composable
