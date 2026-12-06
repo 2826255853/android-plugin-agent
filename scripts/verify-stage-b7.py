@@ -170,7 +170,9 @@ class StageB7Tests(unittest.TestCase):
             self.assertIsNone(coordinator._claim())
 
     def test_timeout_retry_reuses_answer_and_accounts_for_a_distinct_call(self):
-        clarification = json.dumps({**mock_draft(BODY), "question": "What should be saved?", "reply": None})
+        clarification = json.dumps({**mock_draft(BODY), "question": [{
+            "prompt": "What should be saved?", "options": ["Notes", "Tasks", "Contacts"],
+        }], "reply": None})
         replies = iter((ProviderReply(clarification, Usage(24, 12)),
                         ProviderReply(None, None, "MODEL_TIMEOUT"), ProviderReply(clarification, Usage(24, 12))))
         provider = Provider(lambda *_: next(replies))
@@ -233,7 +235,9 @@ class StageB7Tests(unittest.TestCase):
             self.assertFalse(self.store.exists())
 
     def test_round_limit_is_persistent_and_needs_no_extra_call(self):
-        empty = json.dumps({**mock_draft(BODY), "question": "What would you like the plugin to do?", "reply": None})
+        empty = json.dumps({**mock_draft(BODY), "question": [{
+            "prompt": "What would you like the plugin to do?", "options": ["Take notes", "Track tasks", "Browse data"],
+        }], "reply": None})
         provider = Provider(lambda *_: ProviderReply(empty, Usage(24, 12)))
         path = self.home / "inbox.sqlite3"
         with closing(sqlite3.connect(path)) as db:

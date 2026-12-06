@@ -41,6 +41,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -50,6 +51,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -79,6 +81,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.launch
 import org.json.JSONObject
+import org.json.JSONArray
 
 @Composable
 internal fun WorkshopChat(onOpenPlugins: () -> Unit, onDeveloperModeChange: (Boolean) -> Unit) {
@@ -975,28 +978,14 @@ private fun WorkshopTurn(
                                 }
                             }
                             if (message.delivery == Delivery.RECEIVED && event?.optString("type") == "desktop.question") {
-                                var answer by remember(event.optString("eventId")) { mutableStateOf("") }
-                                OutlinedTextField(
-                                    value = answer,
-                                    onValueChange = { if (it.length <= 12_000) answer = it },
-                                    label = { Text("补充信息") },
-                                    modifier = Modifier.fillMaxWidth(),
+                                DesktopClarificationForm(
+                                    event,
                                     enabled = !session.busy,
-                                    minLines = 2,
-                                    maxLines = 5,
+                                    onAnswer = { answer -> session.submitDialogue(message, event, "phone.answer", answer) },
+                                    onCancel = { session.submitDialogue(message, event, "phone.cancel") },
                                 )
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Button(
-                                        enabled = !session.busy && answer.isNotBlank(),
-                                        onClick = { session.submitDialogue(message, event, "phone.answer", answer) },
-                                    ) { Text("提交回答") }
-                                    TextButton(
-                                        enabled = !session.busy,
-                                        onClick = { session.submitDialogue(message, event, "phone.cancel") },
-                                    ) { Text("取消本轮") }
-                                }
                             } else if (message.delivery == Delivery.RECEIVED && event?.optString("type") == "desktop.review") {
-                                var reviewing by remember(event.getString("eventId")) { mutableStateOf(false) }
+                                var reviewing by rememberSaveable(event.getString("eventId")) { mutableStateOf(true) }
                                 Button(enabled = !session.busy, onClick = { reviewing = true }) {
                                     Text(if (developerMode) "审阅完整规格" else "查看插件方案")
                                 }
@@ -1004,32 +993,95 @@ private fun WorkshopTurn(
                                     reviewing = false
                                     session.submitDialogue(message, event, decision)
                                 }
-                                var revision by remember(event.optString("eventId")) { mutableStateOf("") }
-                                OutlinedTextField(
-                                    value = revision,
-                                    onValueChange = { if (it.length <= 12_000) revision = it },
-                                    label = { Text("补充需求或要求修改") },
-                                    modifier = Modifier.fillMaxWidth(),
-                                    enabled = !session.busy,
-                                    minLines = 2,
-                                    maxLines = 5,
-                                )
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Button(
-                                        enabled = !session.busy && revision.isNotBlank(),
-                                        onClick = { session.submitDialogue(message, event, "phone.revise", revision) },
-                                    ) { Text("请求修订") }
-                                    TextButton(
-                                        enabled = !session.busy,
-                                        onClick = { session.submitDialogue(message, event, "phone.cancel") },
-                                    ) { Text("取消本轮") }
-                                }
                             }
                         }
                     }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun DesktopClarificationForm(
+    event: JSONObject,
+    enabled: Boolean,
+    onAnswer: (String) -> Unit,
+    onCancel: () -> Unit,
+) {
+    val eventId = event.optString("eventId")
+    val questions = remember(eventId) { event.optJSONArray("questions") }
+    if (questions == null) {
+        var answer by rememberSaveable(eventId) { mutableStateOf("") }
+        OutlinedTextField(
+            value = answer,
+            onValueChange = { if (it.length <= 12_000) answer = it },
+            label = { Text("补充信息") },
+            modifier = Modifier.fillMaxWidth(),
+            enabled = enabled,
+            minLines = 2,
+            maxLines = 5,
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(enabled = enabled && answer.isNotBlank(), onClick = { onAnswer(answer) }) {
+                Text("提交回答")
+            }
+            TextButton(enabled = enabled, onClick = onCancel) { Text("取消本轮") }
+        }
+        return
+    }
+
+    val selections = remember(eventId) {
+        mutableStateListOf<Int?>().apply { repeat(questions.length()) { add(null) } }
+    }
+    val customAnswers = remember(eventId) {
+        mutableStateListOf<String>().apply { repeat(questions.length()) { add("") } }
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        for (questionIndex in 0 until questions.length()) {
+            val item = questions.getJSONObject(questionIndex)
+            val options = item.getJSONArray("options")
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(item.getString("prompt"), style = MaterialTheme.typography.titleSmall)
+                for (optionIndex in 0 until options.length()) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        RadioButton(
+                            selected = selections[questionIndex] == optionIndex,
+                            onClick = { selections[questionIndex] = optionIndex },
+                            enabled = enabled,
+                        )
+                        Text(
+                            options.getString(optionIndex) + if (optionIndex == 0) "（Agent 建议）" else "",
+                            modifier = Modifier.weight(1f),
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                    }
+                }
+                OutlinedTextField(
+                    value = customAnswers[questionIndex],
+                    onValueChange = { if (it.length <= 2_000) customAnswers[questionIndex] = it },
+                    label = { Text("自定义要求（可留空）") },
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = enabled,
+                    minLines = 1,
+                    maxLines = 3,
+                )
+            }
+        }
+        val complete = (0 until questions.length()).all { index ->
+            selections[index] != null || customAnswers[index].isNotBlank()
+        }
+        Button(enabled = enabled && complete, onClick = {
+            val answers = JSONArray()
+            for (index in 0 until questions.length()) {
+                answers.put(JSONObject()
+                    .put("question", questions.getJSONObject(index).getString("prompt"))
+                    .put("selectedOption", selections[index] ?: JSONObject.NULL)
+                    .put("customText", customAnswers[index].trim()))
+            }
+            onAnswer(JSONObject().put("answers", answers).toString())
+        }) { Text("提交回答") }
+        TextButton(enabled = enabled, onClick = onCancel) { Text("取消本轮") }
     }
 }
 

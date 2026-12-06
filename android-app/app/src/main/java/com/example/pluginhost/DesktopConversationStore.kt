@@ -281,7 +281,20 @@ internal class DesktopConversationStore(context: Context, name: String = "deskto
             val event = JSONObject(cursor.getString(1))
             val review = event.optString("summary").takeIf { event.getString("type") == "desktop.review" }
             val text = when (event.getString("type")) {
-                "desktop.question" -> event.getString("question")
+                "desktop.question" -> event.optJSONArray("questions")?.let { questions ->
+                    buildString {
+                        for (index in 0 until questions.length()) {
+                            val item = questions.getJSONObject(index)
+                            if (isNotEmpty()) append("\n\n")
+                            append(item.getString("prompt"))
+                            val options = item.getJSONArray("options")
+                            for (optionIndex in 0 until options.length()) {
+                                append("\n${optionIndex + 1}. ${options.getString(optionIndex)}")
+                                if (optionIndex == 0) append("（Agent 建议）")
+                            }
+                        }
+                    }
+                } ?: event.getString("question")
                 "desktop.review" -> review.takeUnless { sessionId == previousSession && it == previousReview }
                 else -> null
             }

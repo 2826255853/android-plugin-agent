@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from dialogue_coordinator import DialogueCoordinator, envelope, timestamp
-from dialogue_draft import DRAFT_PROMPT_VERSION, MOCK_NOTES_REQUEST
+from dialogue_draft import DRAFT_PROMPT_VERSION, MOCK_NOTES_REQUEST, check_draft
 from dialogue_protocol import parse, state_of
 from message_protocol import ProtocolError
 from model_boundary import MAX_OUTPUT_BYTES, MAX_OUTPUT_TOKENS, PROMPT_VERSION, ProviderReply, Usage
@@ -25,7 +25,11 @@ from spec_workflow import (
 
 PROJECT = "fixture-notes"
 SAMPLE = load_json(SPEC_DIRECTORY / "examples" / "quick-notes-v1.json")
-REPLY = "我拟了一份支持离线保存的便签方案。\n\n你可以在列表里找到之前写的便签。"
+REPLY = ("方案目标\n提供一款离线随手记插件，用于创建、查看和编辑简短便签。\n\n"
+         "页面与操作\n主页面展示便签列表，并提供新建入口。编辑页面提供标题和正文输入，支持保存与取消。"
+         "用户可以打开列表项继续编辑，也可以删除不再需要的便签。\n\n"
+         "数据与保存\n便签标题和正文保存在本机，应用关闭或重启后仍可读取。插件不请求额外设备权限，也不上传便签内容。\n\n"
+         "边界行为\n空标题按普通文本处理，空列表显示创建提示。取消编辑不覆盖已保存内容，删除前由界面明确触发。")
 CANDIDATE = {"question": None, "reply": REPLY, **{key: value for key, value in SAMPLE.items() if key not in SPEC_METADATA}}
 
 
@@ -130,7 +134,7 @@ class StageB4Tests(unittest.TestCase):
 
     def test_only_the_agent_question_is_published_and_bound_to_draft(self):
         question_text = "你好！你希望这个插件帮你做什么？"
-        proposed = {**CANDIDATE, "question": question_text, "reply": None, "goal": "", "pages": [], "workflows": [], "storesData": None,
+        proposed = {**CANDIDATE, "question": [{"prompt": question_text, "options": ["记录信息", "查询数据", "处理重复任务"]}], "reply": None, "goal": "", "pages": [], "workflows": [], "storesData": None,
                     "collections": [], "acceptanceCriteria": []}
         events, _ = self.round_trip(spec_json(proposed), "waiting_for_user", body="你好")
         draft, question = events[2:]
@@ -139,6 +143,7 @@ class StageB4Tests(unittest.TestCase):
         self.assertEqual(question["specSha256"], draft["specSha256"])
         self.assertEqual(question["specVersion"], draft["specVersion"])
         self.assertEqual(question["question"], question_text)
+        self.assertEqual(len(question["questions"][0]["options"]), 3)
         self.assertNotIn("question", spec)
         with self.assertRaises(SpecError):
             validate_spec(spec, require_confirmable=True)
@@ -178,8 +183,7 @@ class StageB4Tests(unittest.TestCase):
             "missing review reply": spec_json({key: value for key, value in CANDIDATE.items() if key != "reply"}),
             "blank review reply": spec_json({**CANDIDATE, "reply": "  "}),
             "invalid review reply type": spec_json({**CANDIDATE, "reply": [REPLY]}),
-            "review reply exceeds wire limit": spec_json({**CANDIDATE, "reply": "x" * 2001}),
-            "both question and review reply": spec_json({**CANDIDATE, "question": "What should this tool do?"}),
+            "both question and review reply": spec_json({**CANDIDATE, "question": [{"prompt": "What should this tool do?", "options": ["A", "B", "C"]}]}),
             "incomplete review": spec_json({**CANDIDATE, "pages": []}),
             "invalid optional field": spec_json(bad_field),
             "duplicate id": spec_json(duplicate),
@@ -189,6 +193,11 @@ class StageB4Tests(unittest.TestCase):
                 events, _ = self.round_trip(response, "failed")
                 self.assertEqual([(event["type"], event["code"]) for event in events[2:]],
                                  [("desktop.error", "MODEL_INVALID_OUTPUT")])
+
+    def test_complete_plan_text_limit(self):
+        fields = {key: value for key, value in CANDIDATE.items() if key not in {"question", "reply"}}
+        with self.assertRaises(SpecError):
+            check_draft(fields, PROJECT, 1, reply="x" * 12001)
 
     def test_byte_limits_apply_before_parsing_or_invocation(self):
         long_reply = '{"irrelevant":"' + "记" * (MAX_OUTPUT_BYTES // 3) + '"}'

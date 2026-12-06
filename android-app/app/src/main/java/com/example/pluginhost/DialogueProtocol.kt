@@ -102,6 +102,9 @@ object DialogueProtocol {
             checkWire(state in setOf("connected", "queued", "running", "cancelled", "confirmed"))
             if (state == "confirmed") required = required + spec + link + "savedSpecSha256"
         }
+        if (kind == "desktop.question" && value.has("questions")) {
+            required = required + "questions"
+        }
         checkWire(value.keys().asSequence().toSet() == required)
         for (key in setOf("deviceId", "projectId")) checkWire(slug.matches(text(value, key)))
         for (key in required intersect setOf("sessionId", "eventId", "messageId", "inReplyTo")) {
@@ -110,7 +113,27 @@ object DialogueProtocol {
         for (key in required intersect setOf("sequence", "specVersion", "through")) number(value, key)
         for (key in required intersect setOf("specSha256", "savedSpecSha256")) checkWire(digest.matches(text(value, key)))
         for (key in required intersect setOf("text", "question", "summary")) {
-            text(value, key, if (key == "text") 12_000 else 2_000)
+            text(value, key, if (key == "text" || key == "summary") 12_000 else 2_000)
+        }
+        if (kind == "desktop.question" && "questions" in required) {
+            val questions = value.optJSONArray("questions") ?: throw MessageProtocol.ProtocolException("INVALID_REQUEST", "questions")
+            checkWire(questions.length() in 1..5)
+            for (index in 0 until questions.length()) {
+                val item = questions.optJSONObject(index)
+                    ?: throw MessageProtocol.ProtocolException("INVALID_REQUEST", "question")
+                checkWire(item.keys().asSequence().toSet() == setOf("prompt", "options"))
+                val prompt = item.opt("prompt") as? String
+                    ?: throw MessageProtocol.ProtocolException("INVALID_REQUEST", "prompt")
+                checkWire(prompt.isNotBlank() && prompt.codePointCount(0, prompt.length) <= 2_000)
+                val options = item.optJSONArray("options")
+                    ?: throw MessageProtocol.ProtocolException("INVALID_REQUEST", "options")
+                checkWire(options.length() == 3)
+                for (optionIndex in 0 until options.length()) {
+                    val option = options.opt(optionIndex) as? String
+                        ?: throw MessageProtocol.ProtocolException("INVALID_REQUEST", "option")
+                    checkWire(option.isNotBlank() && option.codePointCount(0, option.length) <= 500)
+                }
+            }
         }
         if (isEvent) {
             val created = micros(text(value, "createdAt"))

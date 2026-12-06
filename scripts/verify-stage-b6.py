@@ -196,8 +196,7 @@ class StageB6Tests(unittest.TestCase):
 
 
 def verify_review(phone, review, decision, check_fields=False):
-    phone.tap("审阅完整规格")
-    nodes = phone.expect("审阅规格", "返回会话", f"规格版本 {review['specVersion']}")
+    nodes = phone.expect("审阅规格", "暂不执行", "执行并自动构建", f"规格版本 {review['specVersion']}")
     draft = json.loads(review["specJson"])
     expected = [draft["title"], draft["goal"], f"审阅摘要 SHA-256 {review['specSha256']}"]
     if check_fields:
@@ -258,7 +257,7 @@ def android_acceptance(serial, confirmed_output=None):
         message = phone.outbox()[body]
         b3["wait_call"](home, message["id"])
         phone.tap("刷新规格会话")
-        phone.expect("规格等待审阅", "审阅完整规格")
+        phone.expect("规格等待审阅", "执行并自动构建", "暂不执行")
         return message
 
     reverse = None
@@ -280,9 +279,9 @@ def android_acceptance(serial, confirmed_output=None):
 
             phone.launch()
             phone.open_project("B6 acceptance project")
-            phone.expect("规格等待审阅", "审阅完整规格")
+            phone.expect("审阅规格", "执行并自动构建", "暂不执行")
             with b3["Console"](home, "127.0.0.1", port, spec_store=store) as receiver:
-                verify_review(phone, review, "确认此规格", check_fields=True)
+                verify_review(phone, review, "执行并自动构建", check_fields=True)
                 phone.expect("规格已确认", "规格版本 1")
                 receipt = latest(home, accepted["id"])
                 event = latest(home, accepted["id"], "phone")
@@ -307,15 +306,8 @@ def android_acceptance(serial, confirmed_output=None):
                 phone.tap("刷新规格会话")
                 assert latest(home, accepted["id"]) == receipt
                 assert list(path.parent.iterdir()) == [path]
-                phone.tap("返回会话")
                 rejected = start_review(home, "B6 rejection project", MOCK_NOTES_REQUEST)
-                initial = latest(home, rejected["id"])
-                phone.fill("补充需求或要求修改", "Improve the note editor")
-                phone.tap("请求修订")
-                a5["wait_for"](lambda: latest(home, rejected["id"])["sequence"] > initial["sequence"]
-                               and latest(home, rejected["id"])["type"] == "desktop.review", "revised review")
-                phone.tap("刷新规格会话")
-                verify_review(phone, latest(home, rejected["id"]), "拒绝此规格")
+                verify_review(phone, latest(home, rejected["id"]), "暂不执行")
                 phone.expect("规格已拒绝")
                 phone.launch()
                 phone.open_project("B6 rejection project")
@@ -324,7 +316,7 @@ def android_acceptance(serial, confirmed_output=None):
                 assert not (store / rejected["project_id"]).exists()
                 assert not b3["database"](home, "SELECT name FROM sqlite_master WHERE name = 'tasks'")
                 assert not list(home.rglob("*.zip"))
-        print("PASS Android full review, saved fields and digests, revision, rejection, and restarts")
+        print("PASS Android full plan review, execution decisions, saved fields and digests, and restarts")
     finally:
         if reverse:
             phone.adb("reverse", "--remove", reverse)

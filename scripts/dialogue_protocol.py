@@ -90,7 +90,17 @@ def validate(event):
         require(state in {"connected", "queued", "running", "cancelled", "confirmed"})
         if state == "confirmed":
             required |= SPEC | LINK | {"savedSpecSha256"}
+    if kind == "desktop.question" and "questions" in event:
+        required |= {"questions"}
     _keys(event, required)
+    if kind == "desktop.question" and "questions" in event:
+        require(isinstance(event["questions"], list) and 1 <= len(event["questions"]) <= 5)
+        for item in event["questions"]:
+            require(isinstance(item, dict) and set(item) == {"prompt", "options"})
+            _string(item["prompt"], "prompt", maximum=2000)
+            require(isinstance(item["options"], list) and len(item["options"]) == 3)
+            for option in item["options"]:
+                _string(option, "option", maximum=500)
     _device(event["deviceId"])
     require(PROJECT_ID.fullmatch(_string(event["projectId"], "projectId")) is not None)
     for key in {"sessionId", "eventId", "messageId", "inReplyTo"} & required:
@@ -100,7 +110,7 @@ def validate(event):
     for key in {"specSha256", "savedSpecSha256"} & required:
         _sha(event[key], key)
     for key in {"text", "question", "summary"} & required:
-        _string(event[key], key, maximum=12_000 if key == "text" else 2_000)
+        _string(event[key], key, maximum=12_000 if key in {"text", "summary"} else 2_000)
     if is_event:
         created = _timestamp(event["createdAt"], "createdAt")
         if "expiresAt" in required:

@@ -31,7 +31,12 @@ COMPLETE = {"question": None, "reply": "I drafted a plugin that keeps your notes
             **{key: value for key, value in SAMPLE.items() if key not in SPEC_METADATA}}
 INCOMPLETE = {
     **COMPLETE, "goal": "", "storesData": None, "pages": [], "collections": [],
-    "workflows": [], "acceptanceCriteria": [], "question": "Should notes still be there after a restart?", "reply": None,
+    "workflows": [], "acceptanceCriteria": [],
+    "question": [{"prompt": "Should notes still be there after a restart?",
+                  "options": ["Yes, save locally", "Sync with an account", "No, keep notes temporarily"]},
+                 {"prompt": "How should notes be organized?",
+                  "options": ["A simple list", "By category", "By date"]}],
+    "reply": None,
 }
 
 
@@ -87,11 +92,18 @@ class StageB5Tests(unittest.TestCase):
         return event
 
     def test_two_clarifications_are_bound_and_idempotent(self):
-        partial = {**INCOMPLETE, "goal": "Keep notes after restart", "question": "What should each note contain?"}
+        partial = {**INCOMPLETE, "goal": "Keep notes after restart", "question": [
+            {"prompt": "What should each note contain?",
+             "options": ["A title and note body", "A title, body, and date", "Only note text"]},
+        ]}
         database, coordinator, provider, key = self.make_coordinator([INCOMPLETE, partial, COMPLETE, COMPLETE])
         self.run_call(coordinator)
         first = self.events(coordinator, key)[-1]
-        first_answer = self.phone_event(key, first, "phone.answer", 1, "Keep notes after restart")
+        first_answer_text = json.dumps({"answers": [
+            {"question": item["prompt"], "selectedOption": 0, "customText": ""}
+            for item in first["questions"]
+        ]})
+        first_answer = self.phone_event(key, first, "phone.answer", 1, first_answer_text)
         self.assertFalse(coordinator.submit(first_answer)["duplicate"])
         self.assertTrue(coordinator.submit(first_answer)["duplicate"])
         self.run_call(coordinator)
@@ -109,11 +121,13 @@ class StageB5Tests(unittest.TestCase):
         revised_input = json.loads(provider.requests[1].input_text)
         self.assertEqual(revised_input["userInput"]["inReplyTo"], first["eventId"])
         self.assertEqual(revised_input["userInput"]["specSha256"], first["specSha256"])
-        self.assertEqual(revised_input["userInput"]["question"], first["question"])
+        self.assertEqual(revised_input["userInput"]["questions"], first["questions"])
+        self.assertEqual(json.loads(revised_input["userInput"]["text"]), json.loads(first_answer_text))
+        self.assertTrue(all(len(item["options"]) == 3 for item in first["questions"]))
         self.assertEqual(revised_input["previousDraft"]["version"], first["specVersion"])
         next_input = json.loads(provider.requests[2].input_text)["userInput"]
         self.assertEqual(next_input["inReplyTo"], second["eventId"])
-        self.assertEqual(next_input["question"], second["question"])
+        self.assertEqual(next_input["questions"], second["questions"])
         self.assertEqual(coordinator._session(key)["state"], "result_ready")
         revision = self.phone_event(key, final, "phone.revise", 3, "Add a categories page")
         coordinator.submit(revision)
@@ -232,7 +246,7 @@ def android_acceptance(serial):
                 (message["id"],),
             )[0][0]
             first = json.loads(first_question)
-            phone.fill("补充信息", "Keep weekly notes after restart")
+            phone.fill("自定义要求（可留空）", "Keep weekly notes after restart")
             phone.tap("提交回答")
             b3["wait_call"](home, message["id"])
             phone.expect("规格会话等待补充")
@@ -243,10 +257,10 @@ def android_acceptance(serial):
                 (message["id"],),
             )[0][0]
             second = json.loads(second_question)
-            phone.fill("补充信息", "Store notes locally")
+            phone.fill("自定义要求（可留空）", "Store notes locally")
             phone.tap("提交回答")
             b3["wait_call"](home, message["id"])
-            phone.expect("规格等待审阅", "Quick Notes")
+            phone.expect("规格等待审阅", "Quick Notes", "执行并自动构建", "暂不执行")
             phone_events = [json.loads(row[0]) for row in b3["database"](
                 home,
                 "SELECT payload FROM dialogue_events WHERE direction = 'phone' AND session_id = ? ORDER BY sequence",
@@ -261,15 +275,13 @@ def android_acceptance(serial):
                 home,
                 "SELECT COUNT(*) FROM dialogue_model_calls WHERE session_id = ?", (message["id"],),
             ) == [(3,)]
-            phone.fill("补充需求或要求修改", "Add a categories page")
-            phone.tap("请求修订")
-            b3["wait_call"](home, message["id"])
-            phone.expect("规格等待审阅", "Quick Notes")
+            phone.tap("暂不执行")
+            phone.expect("规格已拒绝")
             assert b3["database"](
                 home,
                 "SELECT COUNT(*) FROM dialogue_model_calls WHERE session_id = ?", (message["id"],),
-            ) == [(4,)]
-        print("PASS Android two-round clarification, bound answers and review revision")
+            ) == [(3,)]
+        print("PASS Android multi-choice clarification, custom answers and deferred plan execution")
     finally:
         if reverse:
             phone.adb("reverse", "--remove", reverse)

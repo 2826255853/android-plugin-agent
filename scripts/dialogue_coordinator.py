@@ -320,7 +320,10 @@ class DialogueCoordinator:
                 user_input = {name: phone_event[name] for name in
                               ("type", "text", "inReplyTo", "specVersion", "specSha256")}
                 if phone_event["type"] == "phone.answer":
-                    user_input["question"] = json.loads(linked["payload"])["question"]
+                    question_event = json.loads(linked["payload"])
+                    user_input["questions"] = question_event.get("questions", [
+                        {"prompt": question_event.get("question", ""), "options": []}
+                    ])
                 request_input = draft_input(
                     row["body"], key[1], version,
                     previous_spec=json.loads(draft["specJson"]), user_input=user_input,
@@ -451,12 +454,12 @@ class DialogueCoordinator:
     def _check_draft(self, key, candidate, *, prompt_version=None):
         try:
             question = reply = None
-            if prompt_version in {"spec-draft-v4", DRAFT_PROMPT_VERSION}:
+            if prompt_version in {"spec-draft-v4", "spec-draft-v5", DRAFT_PROMPT_VERSION}:
                 if not isinstance(candidate, dict) or "question" not in candidate:
                     raise SpecError("model must explicitly provide a question or null")
                 candidate = candidate.copy()
                 question = candidate.pop("question")
-                if prompt_version == DRAFT_PROMPT_VERSION:
+                if prompt_version in {"spec-draft-v5", DRAFT_PROMPT_VERSION}:
                     if "reply" not in candidate:
                         raise SpecError("model must explicitly provide a review reply or null")
                     reply = candidate.pop("reply")

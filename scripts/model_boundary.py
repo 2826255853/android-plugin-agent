@@ -295,18 +295,33 @@ class MockProvider:
         if request.prompt_version == DRAFT_PROMPT_VERSION:
             input_value = strict_object(request.input_text)
             draft = mock_draft(input_value["userMessage"])
-            question = None if draft["goal"] else "你想做个什么样的插件？说说希望它帮你做什么就行。"
+            question = None if draft["goal"] else [{
+                "prompt": "你希望这个插件帮你完成什么？",
+                "options": ["记录和整理信息", "自动处理重复任务", "查询或展示数据"],
+            }]
             user_input = input_value.get("userInput")
             if user_input is not None:
                 previous = input_value["previousDraft"]
                 answer = user_input["text"]
+                if user_input["type"] == "phone.answer":
+                    try:
+                        answers = strict_object(answer)["answers"]
+                        answer = " ".join(
+                            item.get("customText", "") or str(item.get("selectedOption"))
+                            for item in answers
+                        )
+                    except (KeyError, TypeError, ValueError, ProtocolError):
+                        pass
                 if user_input["type"] == "phone.revise":
                     draft = mock_draft(MOCK_NOTES_REQUEST)
                     draft["goal"] = previous["goal"] or answer
                     question = None
                 elif not previous.get("goal", "").strip():
                     draft = {**previous, "goal": answer}
-                    question = "这些内容只保存在这台设备上就可以吗？"
+                    question = [{
+                        "prompt": "这些内容只保存在这台设备上就可以吗？",
+                        "options": ["是，仅保存在本机", "需要账号同步", "不需要保存数据"],
+                    }]
                 elif previous.get("storesData") is None:
                     draft = mock_draft(MOCK_NOTES_REQUEST)
                     draft["goal"] = previous["goal"] or answer
@@ -314,8 +329,19 @@ class MockProvider:
             reply = None
             if question is None:
                 reply = (
-                    "我拟了一份随手记方案。你可以在列表里查看便签，打开编辑页修改，关闭应用后也能保留记录。"
-                    if user_input is None else "我已根据你的补充更新方案。这个插件会在本机保存记录。\n\n你可以在方案里查看页面和操作流程。"
+                    "方案目标\n提供一款离线随手记插件，用于创建、查看和编辑简短便签。\n\n"
+                    "页面与操作\n主页面展示便签列表，并提供新建入口。编辑页面提供标题和正文输入，支持保存与取消。"
+                    "用户可以打开列表项继续编辑，也可以删除不再需要的便签。\n\n"
+                    "数据与保存\n便签标题和正文保存在本机，应用关闭或重启后仍可读取。插件不请求额外设备权限，"
+                    "也不上传便签内容。\n\n"
+                    "边界行为\n空标题按普通文本处理，空列表显示创建提示。取消编辑不覆盖已保存内容，删除前由界面明确触发。"
+                    if user_input is None else
+                    "方案已根据你的补充更新。\n\n"
+                    "方案目标\n提供一款离线随手记插件，用于创建、查看和编辑简短便签。\n\n"
+                    "页面与操作\n主页面展示便签列表并提供新建入口；编辑页面修改标题和正文，支持保存与取消。"
+                    "可以打开已有便签继续编辑，也可以删除便签。\n\n"
+                    "数据与保存\n便签保存在本机，应用关闭或重启后仍可读取，不请求额外设备权限，也不上传内容。\n\n"
+                    "边界行为\n空列表显示创建提示，取消编辑不覆盖已保存内容。"
                 )
             return ProviderReply(dumps({**draft, "question": question, "reply": reply}, ensure_ascii=False), Usage(24, 12))
         return ProviderReply('{"goal":"Keep short notes","storesData":true}', Usage(24, 12))

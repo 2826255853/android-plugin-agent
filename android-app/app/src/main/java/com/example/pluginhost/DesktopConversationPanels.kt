@@ -408,14 +408,19 @@ internal fun DesktopSpecReview(event: JSONObject, onDismiss: () -> Unit, onDecis
                         }
                     }
                 }
-                Text(if (developerMode) "确认后，电脑将保存此版规格。" else "确认后，电脑会保存这份方案。")
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(onClick = { onDecision("phone.confirm") }) { Text(if (developerMode) "确认此规格" else "确认方案") }
-                    TextButton(onClick = { onDecision("phone.reject") }) { Text(if (developerMode) "拒绝此规格" else "拒绝方案") }
+                Text(if (developerMode) "执行后，电脑将保存规格并自动构建插件。" else "执行后，电脑会保存方案并自动构建插件。")
+            }
+        },
+        confirmButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(onClick = { onDecision("phone.reject") }) {
+                    Text("暂不执行")
+                }
+                Button(onClick = { onDecision("phone.confirm") }) {
+                    Text("执行并自动构建")
                 }
             }
         },
-        confirmButton = { TextButton(onClick = onDismiss) { Text("返回会话") } },
     )
 }
 
