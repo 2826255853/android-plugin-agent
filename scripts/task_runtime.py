@@ -55,6 +55,15 @@ def need(condition: Any, code: str) -> None:
         raise TaskError(code)
 
 
+def build_retry_error(task, *, confirmed, stage):
+    if (task["status"] != "stopped" or task["stop_code"] != "REPEATED_ERROR"
+            or task["reserved_micros"] != 0 or not confirmed or stage not in {"building", "testing"}):
+        return "BUILD_RETRY_NOT_ALLOWED"
+    if task["spent_micros"] >= json.loads(task["limits_json"])["maxCostMicros"]:
+        return "COST_LIMIT"
+    return None
+
+
 def encoded(value: Any) -> bytes:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False).encode("utf-8")
 
@@ -397,16 +406,25 @@ class TaskStore:
                                 repairRounds=task["repair_rounds"], toolCalls=task["tool_calls"],
                                 stopCode=task["stop_code"], events=events, modelCalls=calls, builds=builds)
 
-    def confirmation_status(self, event_id: str, project_id: str, version: int, sha256: str) -> str | None:
+    def confirmation_status(self, event_id: str, project_id: str, version: int, sha256: str) -> dict | None:
         """Read the current stage of the exact task bound to a phone confirmation."""
         no_links(self.database)
         with closing(sqlite3.connect(self.database, timeout=1)) as db:
-            row = db.execute("""SELECT t.status FROM confirmation_tasks c JOIN tasks t ON t.id = c.task_id
+            db.row_factory = sqlite3.Row
+            task = db.execute("""SELECT t.* FROM confirmation_tasks c JOIN tasks t ON t.id = c.task_id
                 WHERE c.confirmation_event_id = ? AND c.project_id = ? AND c.spec_version = ? AND c.spec_sha256 = ?""",
                              (event_id, project_id, version, sha256)).fetchone()
-            if row is not None and row[0] in ACTIVE | TERMINAL | {"ready"}:
-                return row[0]
-            return None
+            if task is None or task["status"] not in ACTIVE | TERMINAL | {"ready"}:
+                return None
+            result = {"status": task["status"]}
+            if task["status"] in {"failed", "stopped"}:
+                build = db.execute("""SELECT repair_round, report_json FROM builds WHERE task_id = ?
+                    ORDER BY repair_round DESC LIMIT 1""", (task["id"],)).fetchone()
+                report = json.loads(build["report_json"]) if build else {}
+                current_stage = report.get("stage") if build and build["repair_round"] == task["repair_rounds"] else None
+                result.update(reason=task["stop_code"], buildFailure=report.get("code"),
+                              canRetry=build_retry_error(task, confirmed=True, stage=current_stage) is None)
+            return result
 
     def claim_build(self, task_id: str) -> dict[str, Any]:
         """Claim one coordinator per task/round, including after process restart."""
@@ -484,18 +502,16 @@ class TaskStore:
         """Queue a fresh attempt after an operator fixes a repeated build error."""
         with self._transaction() as db:
             task = self._task(db, task_id)
-            need(task["status"] == "stopped" and task["stop_code"] == "REPEATED_ERROR"
-                 and task["reserved_micros"] == 0, "BUILD_RETRY_NOT_ALLOWED")
             binding = db.execute("SELECT confirmation_event_id FROM confirmation_tasks WHERE task_id = ?",
                                  (task_id,)).fetchone()
-            need(binding is not None, "BUILD_RETRY_NOT_ALLOWED")
             build = db.execute("SELECT report_json FROM builds WHERE task_id = ? AND repair_round = ?",
                                (task_id, task["repair_rounds"])).fetchone()
-            need(build is not None and json.loads(build[0])["stage"] in {"building", "testing"},
-                 "BUILD_RETRY_NOT_ALLOWED")
+            error = build_retry_error(task, confirmed=binding is not None,
+                                      stage=json.loads(build[0])["stage"] if build is not None else None)
+            if error:
+                raise TaskError(error)
             limits = json.loads(task["limits_json"])
             limits["maxCostMicros"] -= task["spent_micros"]
-            need(limits["maxCostMicros"] > 0, "COST_LIMIT")
             successor = "task-" + uuid.uuid4().hex
             now = self.clock()
             db.execute("""INSERT INTO tasks(id, project_id, spec_version, spec_sha256, spec_json,

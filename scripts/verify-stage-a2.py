@@ -252,6 +252,19 @@ class Console:
                     assert payload["inReplyTo"] == request["requestId"] or size is not None
                 return reply.status, payload
 
+    def workshop_status(self, token: str | None = None, credential_id: str | None = None) -> tuple[int, dict]:
+        headers = {"Connection": "close"}
+        if token is not None:
+            headers["Authorization"] = f"Bearer {token}"
+        if credential_id is not None:
+            headers["X-Credential-Id"] = credential_id
+        with closing(http.client.HTTPConnection(*self.address)) as connection:
+            connection.sock = self.tls()
+            connection.request("GET", "/v1/workshop/status", headers=headers)
+            with connection.getresponse() as reply:
+                assert reply.getheader("Cache-Control") == "no-store"
+                return reply.status, json.loads(reply.read())
+
 
 def pairing_request(code: str, *, expiry=timedelta(minutes=5), device_id=DEVICE) -> dict:
     expires = now() + expiry
@@ -402,6 +415,11 @@ def run(home: Path, address: str) -> None:
         expect_error(receiver.post("/v1/pair", request), 403, "PAIRING_REQUIRED")
         query["credentialId"] = approved["credentialId"]
         token = approved["credential"]
+        expect_error(receiver.workshop_status(), 401, "AUTH_REQUIRED")
+        expect_error(receiver.workshop_status(token, UNKNOWN_CREDENTIAL), 401, "AUTH_REQUIRED")
+        assert receiver.workshop_status(token, query["credentialId"]) == (
+            200, {"dialogueReady": True, "generationReady": True},
+        )
         expect_error(receiver.post("/v1/status", query, token), 404, "MESSAGE_NOT_FOUND")
         assert receiver.command("devices")[0]["status"] == "paired"
         for _ in range(PAIRING_ATTEMPTS - 6):
@@ -488,6 +506,7 @@ def run(home: Path, address: str) -> None:
         other_receipt = expect_receipt(receiver.post("/v1/messages", other_message, other_token), other_message)
         assert other_receipt["requestId"] != receipt["requestId"]
         assert receiver.command(f"revoke {DEVICE}")["status"] == "revoked"
+        expect_error(receiver.workshop_status(token, query["credentialId"]), 403, "DEVICE_REVOKED")
         for path, request in (("/v1/messages", message), ("/v1/status", query)):
             status, revoked = receiver.post(path, request, token)
             assert status == 403 and revoked["operation"] == "pair.revoked"

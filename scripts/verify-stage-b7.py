@@ -20,6 +20,7 @@ from uuid import uuid4
 
 from dialogue_coordinator import DialogueCoordinator, envelope, timestamp
 from dialogue_draft import MOCK_NOTES_REQUEST, mock_draft
+from dialogue_protocol import ProtocolError
 from model_boundary import MAX_CLARIFICATIONS, MAX_OUTPUT_BYTES, MAX_OUTPUT_TOKENS, MOCK_MODEL
 from model_boundary import RATES, Config, MockProvider, ProviderReply, Usage
 from receiver_inbox import Inbox
@@ -167,6 +168,42 @@ class StageB7Tests(unittest.TestCase):
             self.assertIsNone(call["content_sha256"])
             self.assertEqual(provider.calls, 1)
             self.assertIsNone(coordinator._claim())
+
+    def test_timeout_retry_reuses_answer_and_accounts_for_a_distinct_call(self):
+        clarification = json.dumps({**mock_draft(BODY), "question": "What should be saved?", "reply": None})
+        replies = iter((ProviderReply(clarification, Usage(24, 12)),
+                        ProviderReply(None, None, "MODEL_TIMEOUT"), ProviderReply(clarification, Usage(24, 12))))
+        provider = Provider(lambda *_: next(replies))
+        with closing(sqlite3.connect(":memory:")) as db:
+            coordinator = self.open(db, provider, budget=3 * RESERVE)
+            key = self.ingest(coordinator)
+            coordinator._call(*coordinator._claim())
+            head = self.events(coordinator, key)[-1]
+            answer = envelope(key, "phone.answer", eventId=str(uuid4()), sequence=1,
+                              createdAt=timestamp(), messageId=key[2], inReplyTo=head["eventId"],
+                              text="Weekly notes", specVersion=head["specVersion"], specSha256=head["specSha256"])
+            coordinator.submit(answer)
+            _, timed_out = coordinator._claim()
+            coordinator._call(key, timed_out)
+            head = self.events(coordinator, key)[-1]
+            self.assertEqual("MODEL_TIMEOUT", head["code"])
+            self.assertIsNone(coordinator._claim())
+            retry = envelope(key, "phone.retry", eventId=str(uuid4()), sequence=2,
+                             createdAt=timestamp(), messageId=key[2], inReplyTo=head["eventId"])
+            self.assertFalse(coordinator.submit(retry)["duplicate"])
+            self.assertTrue(coordinator.submit(retry)["duplicate"])
+            with self.assertRaises(ProtocolError) as stale:
+                coordinator.submit(dict(retry, eventId=str(uuid4()), sequence=3))
+            self.assertEqual("STALE_EVENT", stale.exception.code)
+            retried_key, retried = coordinator._claim()
+            self.assertEqual(key, retried_key)
+            self.assertEqual(timed_out.input_text, retried.input_text)
+            self.assertNotEqual(timed_out.request_id, retried.request_id)
+            coordinator._call(retried_key, retried)
+            calls = coordinator.model_ledger(key[1])["calls"]
+            self.assertEqual(3, len(calls))
+            self.assertEqual(RESERVE, next(call["charged_nano_usd"] for call in calls if call["status"] == "uncertain"))
+            self.assertEqual("desktop.question", self.events(coordinator, key)[-1]["type"])
 
     def test_cancel_is_idempotent_and_keeps_uncertain_usage(self):
         started, release = threading.Event(), threading.Event()

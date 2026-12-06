@@ -123,7 +123,7 @@ internal fun DesktopCandidatePanel(
                                 "revoked" -> "已撤销"
                                 else -> when {
                                     item.key == session.downloadingCandidate -> "正在下载"
-                                    item.state == "interrupted" || item.requestId != null || item.offset > 0 -> "可续传"
+                                    item.resumable -> "可续传"
                                     else -> "待下载"
                                 }
                             }

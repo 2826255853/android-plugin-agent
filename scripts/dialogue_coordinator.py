@@ -296,7 +296,8 @@ class DialogueCoordinator:
             version = next_version(self.spec_store, key[1])
             latest_phone = self.database.execute("""
                 SELECT payload FROM dialogue_events WHERE device_id = ? AND project_id = ? AND session_id = ?
-                    AND direction = 'phone' ORDER BY sequence DESC LIMIT 1
+                    AND direction = 'phone' AND json_extract(payload, '$.type') IN ('phone.answer', 'phone.revise')
+                ORDER BY sequence DESC LIMIT 1
             """, key).fetchone()
             request_input = draft_input(row["body"], key[1], version)
             if latest_phone is not None:
@@ -582,6 +583,8 @@ class DialogueCoordinator:
                     self._record_submission(key, event)
                     state = "cancelled" if kind in {"phone.cancel", "phone.reject"} else "queued"
                     self._publish(key, "desktop.status", state=state)
+                    if kind == "phone.retry":
+                        self._activate_next(*key[:2])
             if kind == "phone.confirm":
                 error = self._finish_confirmation(confirmation)
                 if error:

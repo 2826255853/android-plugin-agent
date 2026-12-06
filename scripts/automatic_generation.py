@@ -30,6 +30,7 @@ class AutomaticGeneration:
         self.poll_seconds = poll_seconds
         self.stopped = threading.Event()
         self.wake = threading.Event()
+        self.environment_unavailable = False
         self.worker = threading.Thread(target=self._work, name="automatic-generation", daemon=True)
 
     def start(self):
@@ -43,9 +44,15 @@ class AutomaticGeneration:
     def _run(self, task_id: str):
         qemu = self.runtime / "qemu-runtime" / "qemu-system-x86_64.exe"
         image = self.runtime / "image"
-        if not qemu.is_file() or not image.is_dir():
+        try:
+            if not all(path.is_file() for path in (qemu, image / "vmlinuz", image / "rootfs.cpio.gz")):
+                self.environment_unavailable = True
+                return False
+            isolation = SandboxConfig.load(qemu.resolve(), image.resolve())
+        except (OSError, ValueError, KeyError, TypeError):
+            self.environment_unavailable = True
             return False
-        isolation = SandboxConfig.load(qemu.resolve(), image.resolve())
+        self.environment_unavailable = False
         pipeline = GenerationPipeline(self.store, isolation, scratch=self.store.root / "isolation-runs")
         providers = {"mock": MockProvider, "openai": OpenAIProvider, "kakou": RelayProvider}
         coordinator = RepairCoordinator(self.store, self.model_config,

@@ -19,6 +19,16 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
+internal enum class DesktopServiceStatus(val label: String) {
+    CHECKING("正在连接电脑"), CONNECTED("电脑已连接"), OFFLINE("手机未联网"),
+    UNREACHABLE("电脑连接中断"), UNAVAILABLE("电脑服务异常"), PAIRING_REQUIRED("需要重新配对"),
+}
+
+internal data class DesktopWorkshopStatus(
+    val service: DesktopServiceStatus = DesktopServiceStatus.CHECKING,
+    val health: DesktopWorkshopHealth? = null,
+)
+
 /** Process-scoped to serialize queue work across Activity recreation. */
 internal class DesktopConversationSession private constructor(context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -42,7 +52,7 @@ internal class DesktopConversationSession private constructor(context: Context) 
         private set
     var dialogueReplies by mutableStateOf<Map<String, List<DesktopDialogueReply>>>(emptyMap())
         private set
-    var taskStatuses by mutableStateOf<Map<String, DesktopTaskStatus>>(emptyMap())
+    var taskStatuses by mutableStateOf<Map<String, DesktopTaskProgress>>(emptyMap())
         private set
     var rejectedDialogues by mutableStateOf<Set<String>>(emptySet())
         private set
@@ -227,7 +237,34 @@ internal class DesktopConversationSession private constructor(context: Context) 
 
     fun refreshDialogue() = work { syncDialogue() }
 
-    suspend fun pollDialogue(selected: DesktopProject) {
+    suspend fun pollWorkshopStatus(current: DesktopLink, onStatus: (DesktopWorkshopStatus) -> Unit) {
+        while (link == current) {
+            val status = try {
+                val health = io {
+                    requireNetwork(current.endpoint)
+                    client.workshopHealth(current.endpoint, credential())
+                }
+                DesktopWorkshopStatus(DesktopServiceStatus.CONNECTED, health)
+            } catch (failure: DesktopFailure) {
+                val service = when {
+                    failure.pairingLost -> DesktopServiceStatus.PAIRING_REQUIRED
+                    failure.code == "DESKTOP_OFFLINE" -> DesktopServiceStatus.OFFLINE
+                    failure.code in setOf("INTERNAL_ERROR", "DESKTOP_RESPONSE") -> DesktopServiceStatus.UNAVAILABLE
+                    else -> DesktopServiceStatus.UNREACHABLE
+                }
+                DesktopWorkshopStatus(service)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                DesktopWorkshopStatus(DesktopServiceStatus.UNAVAILABLE)
+            }
+            if (link != current) return
+            onStatus(status)
+            delay(DIALOGUE_POLL_MS)
+        }
+    }
+
+    suspend fun pollDialogue(selected: DesktopProject, onSynced: (Boolean) -> Unit) {
         var interval = DIALOGUE_POLL_MS
         while (project == selected) {
             workLock.withLock {
@@ -240,6 +277,7 @@ internal class DesktopConversationSession private constructor(context: Context) 
                     if (project == selected) dialogueNotice = "CONVERSATION_STORAGE"
                 }
             }
+            if (project == selected) onSynced(dialogueNotice == null)
             interval = if (dialogueNotice == null) DIALOGUE_POLL_MS else (interval * 2).coerceAtMost(30_000L)
             delay(interval)
         }
@@ -550,8 +588,8 @@ internal class DesktopConversationSession private constructor(context: Context) 
             val head = localHeads[message.id]
             val settled = when (head?.optString("state")) {
                 "cancelled" -> true
-                "confirmed" -> statuses[message.id]?.active == false
-                else -> head?.optString("type") == "desktop.error"
+                "confirmed" -> statuses[message.id]?.status in setOf(DesktopTaskStatus.BUILT, DesktopTaskStatus.CANCELLED)
+                else -> head?.optString("type") == "desktop.error" && head.optString("code") != "MODEL_TIMEOUT"
             }
             !automatic || !settled || acknowledgements[message.id] != head?.getInt("sequence")
         }
@@ -586,7 +624,7 @@ internal class DesktopConversationSession private constructor(context: Context) 
                             coroutine.ensureActive()
                             val page = client.pullDialogue(current.endpoint, identity, credential, selected.id, message.id, through)
                             through = store.applyDialoguePage(message, page.events)
-                            page.taskStatus?.let { statuses[message.id] = it }
+                            page.taskProgress?.let { statuses[message.id] = it }
                         } while (page.events.getBoolean("hasMore"))
                         coroutine.ensureActive()
                         if (through > (acknowledgements[message.id] ?: 0)) {
@@ -825,7 +863,7 @@ private fun detailedDesktopFailureText(code: String) = when (code) {
     "MODEL_INPUT_TOO_LARGE" -> "需求超过模型输入上限，请缩短需求后发送新消息。"
     "MODEL_INVALID_OUTPUT" -> "模型返回的规格格式无效，请简化需求后发送新消息。"
     "MODEL_OUTPUT_TOO_LARGE" -> "模型返回的规格超过大小上限，请缩小需求范围后发送新消息。"
-    "MODEL_TIMEOUT" -> "模型响应超时，可能已计费。请在电脑核对用量后决定是否发送新消息。"
+    "MODEL_TIMEOUT" -> "模型响应超时，本次可能已计费。可点击「重试请求」在这里继续，重试会使用项目剩余预算。"
     "MODEL_UNAVAILABLE" -> "模型服务暂时不可用，可能已计费。请在电脑核对用量和连接后决定是否发送新消息。"
     "MODEL_AUTH_FAILED", "MODEL_CONFIG_INVALID" -> "模型认证或配置失败，请在电脑核对模型和凭据后发送新消息。"
     "MODEL_RATE_LIMITED", "MODEL_BUSY" -> "模型当前繁忙，请稍后手动发送新消息。"

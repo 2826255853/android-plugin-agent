@@ -25,6 +25,7 @@ FIELDS = {
     "desktop.error": {"code"},
     "phone.answer": LINK | SPEC | {"text"},
     "phone.cancel": LINK,
+    "phone.retry": LINK,
     "phone.revise": LINK | SPEC | {"text"},
     "phone.confirm": LINK | SPEC,
     "phone.reject": LINK | SPEC,
@@ -181,6 +182,9 @@ def check_submission(event, head, prior, next_sequence, now):
     require(event["inReplyTo"] == head["eventId"] and event["messageId"] == head["messageId"], "STALE_EVENT")
     kind = event["type"]
     state = state_of(head)
+    if kind == "phone.retry":
+        require(head["type"] == "desktop.error" and head["code"] == "MODEL_TIMEOUT", "INVALID_STATE")
+        return "accepted"
     if kind == "phone.cancel":
         check_transition(state, "cancelled")
         return "accepted"

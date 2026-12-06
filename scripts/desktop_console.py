@@ -40,6 +40,8 @@ ERRORS = {
     "RECEIVER_ALREADY_RUNNING": "接收服务已由另一个窗口或命令行启动",
     "PAIRING_EXPIRED": "申请已过期或已处理，请重新发起配对",
     "BUILD_NOT_AVAILABLE": "构建尚未满足候选包发布条件",
+    "BUILD_RETRY_NOT_ALLOWED": "所选任务当前无法重新构建，请刷新构建记录",
+    "COST_LIMIT": "任务剩余构建预算不足",
     "DEVICE_REVOKED": "设备配对已撤销，请重新配对",
     "DELIVERY_NOT_FOUND": "找不到该候选包",
     "DELIVERY_DESTINATION_EXISTS": "目标文件已存在，请选择新的文件名",
@@ -306,6 +308,7 @@ class DesktopConsole:
         self.target_box = self.field(row, "目标设备", self.target, 28, choices=(), readonly=True)
         self.target_box.bind("<<ComboboxSelected>>", lambda _: self.update_controls())
         self.build_button = self.button(row, "运行隔离构建", self.run_build)
+        self.retry_build_button = self.button(row, "重新构建", self.retry_build)
         self.publish_button = self.button(row, "发布所选构建", self.publish, accent=True, receiver=True)
         self.export_button = self.button(row, "导出 ZIP", self.export_zip)
         row = self.bar(page)
@@ -368,6 +371,7 @@ class DesktopConsole:
         available = current and bool(build.get("packageSha256"))
         buildable = current and build.get("taskStatus") == "ready" and not self.test_run and not busy
         self.build_button.configure(state="normal" if buildable else "disabled")
+        self.retry_build_button.configure(state="normal" if current and build.get("canRetry") and not busy else "disabled")
         self.export_button.configure(state="normal" if available and not busy else "disabled")
         self.publish_button.configure(state="normal" if running and available and self.target.get() in self.targets else "disabled")
         for control in (self.run_button, self.emulator_button):
@@ -559,7 +563,9 @@ class DesktopConsole:
                 for build in builds:
                     key = f'{task["taskId"]}:{build.get("buildId", "")}'
                     self.builds[key] = {"projectId": history["projectId"], "specVersion": spec["version"],
-                                        "taskId": task["taskId"], "taskStatus": task["status"], **build}
+                                        "taskId": task["taskId"], "taskStatus": task["status"], "stopCode": task["stopCode"],
+                                        "canRetry": task["retryBuildId"] is not None and task["retryBuildId"] == build.get("buildId"),
+                                        **build}
                     rows[key] = (spec["version"], task["taskId"], build.get("buildId", "—"),
                                  "构建成功" if build.get("ok") else build.get("code") or task["status"])
         self.history_note.set(f'{history["projectId"]}  ·  已确认规格 {len(history["versions"])} 个  ·  任务或构建 {len(rows)} 项')
@@ -589,6 +595,23 @@ class DesktopConsole:
                          self.python_command("plugin_generation.py", "--store", str(self.task_store), "run",
                                              build["taskId"], "--qemu", str(qemu), "--image", str(image),
                                              "--provider", self.provider.get()))
+
+    def retry_build(self):
+        build = self.builds.get(self.selected(self.build_tree), {})
+        project = self.project.get().strip()
+        if project != build.get("projectId") or not build.get("canRetry"):
+            return
+
+        def queue():
+            self.make_store().retry_build(build["taskId"])
+            return project_history(project, DEFAULT_SPEC_STORE, self.task_store)
+
+        def queued(history):
+            if self.project.get().strip() == project:
+                self.show_history(history)
+            self.feedback.set("已排队重新构建，结果将回到手机原会话")
+
+        self.submit("排队重新构建", queue, queued)
 
     def model_ledger(self):
         project = self.project.get().strip()

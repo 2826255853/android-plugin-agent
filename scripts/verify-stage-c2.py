@@ -54,7 +54,7 @@ class StageC2Tests(unittest.TestCase):
             self.assertEqual(self.b6.key[1], binding[1])
             self.assertEqual(self.b6.review["specVersion"], binding[2])
             self.assertEqual(receipt["savedSpecSha256"], binding[3])
-            self.assertEqual("ready", coordinator.task_status(pull))
+            self.assertEqual({"status": "ready"}, coordinator.task_status(pull))
             self.assertIsNone(self.tasks.confirmation_status(event["eventId"], binding[1], binding[2], "0" * 64))
             self.assertEqual(event["eventId"], task_view["confirmationEventId"])
             self.assertEqual("confirmed", saved["status"])
@@ -152,14 +152,17 @@ class StageC2Tests(unittest.TestCase):
                 self.tasks.record_failure(task_id, "testing", "INTERACTION_TEST_FAILED")
                 spec_hash = self.tasks.inspect(task_id)["specSha256"]
                 self.tasks.save_build(task_id, {"taskId": task_id, "specSha256": spec_hash, "ok": False,
-                                                "deliverable": False, "stage": "testing"})
-                if coordinator.task_status(pull) != "stopped":
+                                                "deliverable": False, "stage": "testing", "specVersion": 1,
+                                                "code": "INTERACTION_TEST_FAILED"})
+                if coordinator.task_status(pull)["status"] != "stopped":
                     self.tasks.begin_repair(task_id)
+            self.assertEqual({"status": "stopped", "reason": "REPEATED_ERROR", "canRetry": True,
+                              "buildFailure": "INTERACTION_TEST_FAILED"}, coordinator.task_status(pull))
             with closing(sqlite3.connect(self.tasks.database)) as tasks_db:
                 target = tasks_db.execute("SELECT * FROM automatic_delivery_targets").fetchone()
                 self.assertEqual(task_id, target[0])
             retry = self.tasks.retry_build(task_id)["taskId"]
-            self.assertEqual("ready", coordinator.task_status(pull))
+            self.assertEqual({"status": "ready"}, coordinator.task_status(pull))
             self.assertEqual([retry], self.tasks.ready_tasks())
             self.assertEqual(2, len(self.tasks.inspect(task_id)["builds"]))
             self.assertEqual("stopped", self.tasks.inspect(task_id)["status"])

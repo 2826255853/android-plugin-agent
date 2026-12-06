@@ -10,7 +10,8 @@
 
 | 情形 | 恢复操作 |
 | --- | --- |
-| `MODEL_TIMEOUT`、`MODEL_UNAVAILABLE`、`MODEL_USAGE_UNCERTAIN` | 若缺少可靠用量，保守计入整笔预留，并保留原错误分类。电脑核对提供方用量后，可在本机账本中结算。用户明确发送新需求时按同项目剩余额度检查。 |
+| `MODEL_TIMEOUT` | 在原会话点击「重试请求」，沿用需求与最近提交的回答或修订。新调用受剩余项目预算和本轮调用次数限制。原调用缺少可靠用量时保守计入整笔预留，可在电脑账本中核对。 |
+| `MODEL_UNAVAILABLE`、`MODEL_USAGE_UNCERTAIN` | 缺少可靠用量时保守计入整笔预留。电脑核对提供方用量后，可在本机账本中结算。用户明确发送新需求时按同项目剩余额度检查。 |
 | `MODEL_AUTH_FAILED`、`MODEL_CONFIG_INVALID` | 在电脑核对模型配置和 Windows 凭据，再手动发送新需求。适配器明确获知认证请求被拒绝时，结算为零。 |
 | `MODEL_INVALID_OUTPUT`、`MODEL_OUTPUT_TOO_LARGE`、`MODEL_INPUT_TOO_LARGE` | 简化或缩小需求后手动发送。拒绝的模型输出仍按可核对用量计费。 |
 | `MODEL_BUDGET_EXHAUSTED`、`MODEL_ROUND_LIMIT` | 额度不足时先核对电脑账本及配置。触及轮数上限时可整理需求并开启新回合，同项目的累计预算仍适用。 |

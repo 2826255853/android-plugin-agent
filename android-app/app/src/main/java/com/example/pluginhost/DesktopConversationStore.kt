@@ -130,7 +130,7 @@ internal class DesktopConversationStore(context: Context, name: String = "deskto
                 .put("createdAt", messageTimestamp())
                 .put("messageId", message.id)
                 .put("inReplyTo", head.getString("eventId"))
-            if (type != "phone.cancel") {
+            if (type in setOf("phone.answer", "phone.revise", "phone.confirm", "phone.reject")) {
                 event.put("specVersion", head.getInt("specVersion"))
                     .put("specSha256", head.getString("specSha256"))
             }

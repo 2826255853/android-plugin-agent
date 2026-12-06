@@ -41,7 +41,7 @@ from openai_model import OpenAIProvider
 from plugin_delivery import (DeliveryError, inspect_candidate, list_candidates, publish_candidate,
                              read_candidate, revoke_candidate)
 from receiver_inbox import Inbox
-from task_runtime import DEFAULT_STORE as DEFAULT_TASK_STORE, TaskError, TaskStore
+from task_runtime import CODE, DEFAULT_STORE as DEFAULT_TASK_STORE, TaskError, TaskStore
 from receiver_storage import ReceiverStorage, StorageError
 from relay_model import RelayProvider
 from spec_workflow import SPEC_DIRECTORY
@@ -63,6 +63,7 @@ DIALOGUE_ROUTES = {
     "/v1/dialogue/submit": "phone.",
 }
 DELIVERY_ROUTES = {f"/v1/delivery/{action}": f"delivery.{action}" for action in ("query", "lookup", "download")}
+WORKSHOP_STATUS_PATH = "/v1/workshop/status"
 HOST_UPDATE_PATH = "/v1/host-update"
 HOST_UPDATE_SEGMENT = 512 * 1024
 MAX_HOST_APK = 64 * 1024 * 1024
@@ -151,6 +152,7 @@ class Receiver:
         self.message_store = inbox
         self.database = inbox.database
         self.task_store = task_store
+        self.automatic_generation = None
         self.dialogue = DialogueCoordinator(inbox, provider, providers=providers, config=model_config, spec_store=spec_store,
                                             task_store=task_store,
                                             task_max_cost_micros=task_max_cost_micros)
@@ -380,7 +382,17 @@ class Receiver:
                     except (OSError, sqlite3.Error, TaskError):
                         task_status = None
                     if task_status is not None:
-                        headers["X-Dialogue-Task-Status"] = task_status
+                        headers["X-Dialogue-Task-Status"] = task_status["status"]
+                        reason = task_status.get("reason")
+                        if (task_status["status"] == "ready" and self.automatic_generation is not None
+                                and self.automatic_generation.environment_unavailable):
+                            reason = "ISOLATION_UNAVAILABLE"
+                        for header, code in (("X-Dialogue-Task-Reason", reason),
+                                             ("X-Dialogue-Build-Failure", task_status.get("buildFailure"))):
+                            if isinstance(code, str) and CODE.fullmatch(code):
+                                headers[header] = code
+                        if task_status.get("canRetry"):
+                            headers["X-Dialogue-Build-Retry"] = "true"
                 return page, headers
             if kind == "dialogue.ack":
                 return self.dialogue.acknowledge(request), {}
@@ -459,11 +471,20 @@ class Receiver:
             raise ProtocolError("INTERNAL_ERROR")
         return record
 
-    def check_host_update_pairing(self, token: str, credential_id: str) -> None:
+    def check_active_pairing(self, token: str, credential_id: str) -> None:
         with self.lock:
             record = self._paired_credential(token, credential_id)
             if date(record["credentialExpiresAt"]) <= now():
                 raise ProtocolError("PAIRING_EXPIRED")
+
+    def workshop_status(self, token: str, credential_id: str) -> dict:
+        self.check_active_pairing(token, credential_id)
+        generation = self.automatic_generation
+        return {
+            "dialogueReady": self.dialogue.worker.is_alive() and not self.dialogue.stopped.is_set(),
+            "generationReady": generation is not None and generation.worker.is_alive()
+            and not generation.stopped.is_set() and not generation.environment_unavailable,
+        }
 
     def plugin_sync_account(self, token: str, credential_id: str) -> str:
         # Called while holding the receiver and database locks, including at commit.
@@ -738,12 +759,20 @@ class ReceiverHandler(BaseHTTPRequestHandler):
         if self.path == plugin_sync.PATH or self.path.startswith(plugin_sync.PATH + "/"):
             self.handle_plugin_sync()
             return
+        if self.path == WORKSHOP_STATUS_PATH:
+            try:
+                status = self.server.receiver.workshop_status(self.bearer_token(), self.credential_id())
+            except ProtocolError as error:
+                self.failure(None, error.code, None)
+                return
+            self.respond(200, status)
+            return
         segment = re.fullmatch(rf"{HOST_UPDATE_PATH}/([a-f0-9]{{64}})/([0-9]{{1,8}})", self.path)
         if self.path != HOST_UPDATE_PATH and segment is None:
             self.send_error(404)
             return
         try:
-            self.server.receiver.check_host_update_pairing(self.bearer_token(), self.credential_id())
+            self.server.receiver.check_active_pairing(self.bearer_token(), self.credential_id())
         except ProtocolError as error:
             self.failure(None, error.code, None)
             return
@@ -1025,6 +1054,7 @@ def running_receiver(bind: str, port: int, *, model_provider: str = DEFAULT_MODE
                 fingerprint=server.receiver.fingerprint,
                 publish_delivery=server.receiver.publish_delivery,
             )
+            server.receiver.automatic_generation = automatic_generation
             automatic_generation.start()
             worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1})
             worker.start()

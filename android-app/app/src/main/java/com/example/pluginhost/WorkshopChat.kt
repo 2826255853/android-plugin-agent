@@ -115,6 +115,9 @@ internal fun WorkshopChat(onOpenPlugins: () -> Unit, onDeveloperModeChange: (Boo
     }
     val pending = session.pendingCandidates.entries.firstOrNull { it.key == project }
         ?: session.pendingCandidates.entries.firstOrNull()
+    val interrupted = session.candidates.firstOrNull { it.resumable && it.key != session.downloadingCandidate }
+    val candidateOffer = if (project != null && interrupted != null) project to interrupted
+        else pending?.let { it.key to it.value }
     val colors = MaterialTheme.colorScheme
     val openPairing = {
         focus.clearFocus()
@@ -174,10 +177,18 @@ internal fun WorkshopChat(onOpenPlugins: () -> Unit, onDeveloperModeChange: (Boo
                         scope.launch { drawer.open() }
                     }
                 },
-                action = { if (!showPairing) ConnectionBadge(session, openPairing) },
+                action = {
+                    if (!showPairing) {
+                        if (project == null) ConnectionBadge(session, openPairing)
+                        else TextButton(onClick = openPairing) { Text("连接设置") }
+                    }
+                },
             )
-            if (!showPairing && discoveryLink != null && pending != null) {
-                val (offeredProject, candidate) = pending
+            if (!showPairing && candidateOffer != null &&
+                (discoveryLink != null || interrupted != null)
+            ) {
+                val (offeredProject, candidate) = candidateOffer
+                val resuming = interrupted?.key == candidate.key
                 Surface(
                     modifier = Modifier.align(Alignment.CenterHorizontally).widthIn(max = 680.dp)
                         .fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
@@ -190,17 +201,23 @@ internal fun WorkshopChat(onOpenPlugins: () -> Unit, onDeveloperModeChange: (Boo
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Column(Modifier.weight(1f)) {
-                            Text("有新插件可安装", style = MaterialTheme.typography.titleSmall)
-                            Text("${offeredProject.name} · ${candidate.receipt.getString("pluginName")}",
+                            Text(if (resuming) "插件包下载中断" else "有新插件可安装",
+                                style = MaterialTheme.typography.titleSmall)
+                            val pluginName = candidate.receipt.getString("pluginName")
+                            Text(if (resuming) pluginName else "${offeredProject.name} · $pluginName",
                                 style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
                         }
-                        TextButton(enabled = !session.busy, onClick = {
+                        TextButton(enabled = !session.busy && discoveryLink?.endpoint?.fingerprint == offeredProject.fingerprint, onClick = {
                             focus.clearFocus()
-                            session.reviewOfferedCandidate(offeredProject, candidate) {
-                                showCandidatesFor = offeredProject.id
-                                reviewCandidateKey = candidate.key
+                            if (resuming) {
+                                session.downloadCandidate(candidate)
+                            } else {
+                                session.reviewOfferedCandidate(offeredProject, candidate) {
+                                    showCandidatesFor = offeredProject.id
+                                    reviewCandidateKey = candidate.key
+                                }
                             }
-                        }) { Text("查看并安装") }
+                        }) { Text(if (resuming) "继续下载" else "查看并安装") }
                     }
                 }
             }
@@ -691,20 +708,40 @@ private fun WorkshopThread(
     val scroll = rememberLazyListState()
     val newest = messages.lastOrNull()?.id
     LaunchedEffect(newest) { if (newest != null) scroll.scrollToItem(0) }
-    val matches = session.link?.endpoint?.fingerprint == project.fingerprint
-    val canConnect = matches && session.link?.blockedReason == null
+    val projectLink = session.link?.takeIf { it.endpoint.fingerprint == project.fingerprint }
+    val canConnect = projectLink != null && projectLink.blockedReason == null
     val canRetry = canConnect && messages.any { it.delivery == Delivery.QUEUED || it.delivery == Delivery.RETRYABLE }
     val hasReceipts = messages.any { it.delivery == Delivery.RECEIVED }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    LaunchedEffect(session, project, lifecycle, canConnect, hasReceipts) {
+    var workshopStatus by remember(project, projectLink) { mutableStateOf(DesktopWorkshopStatus()) }
+    LaunchedEffect(session, project, projectLink, lifecycle) {
+        if (canConnect) {
+            lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                workshopStatus = DesktopWorkshopStatus()
+                session.pollWorkshopStatus(requireNotNull(projectLink)) { workshopStatus = it }
+            }
+        }
+    }
+    val connected = workshopStatus.service == DesktopServiceStatus.CONNECTED
+    var dialogueSynced by remember(project, projectLink, connected) { mutableStateOf(false) }
+    LaunchedEffect(session, project, projectLink, lifecycle, connected, hasReceipts) {
         if (canConnect && hasReceipts) {
-            lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) { session.pollDialogue(project) }
+            lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                dialogueSynced = false
+                session.pollDialogue(project) { dialogueSynced = it }
+            }
         }
     }
     val colors = MaterialTheme.colorScheme
     Column(Modifier.widthIn(max = 680.dp).fillMaxSize()) {
-        if (!matches) WorkshopNotice("此项目关联另一台电脑，重新连接该电脑后可发送。")
-        connectionProblem(session, developerMode)?.let { WorkshopNotice(it) }
+        val serviceLabel = when {
+            projectLink == null -> "未连接项目电脑"
+            !canConnect -> DesktopServiceStatus.PAIRING_REQUIRED.label
+            else -> workshopStatus.service.label
+        }
+        WorkshopStatusBar(serviceLabel, connected, workshopAssistantStatus(workshopStatus, session, hasReceipts, dialogueSynced))
+        if (session.link != null && projectLink == null) WorkshopNotice("此项目关联另一台电脑，重新连接该电脑后可发送。")
+        if (!connected) connectionProblem(session, developerMode)?.let { WorkshopNotice(it) }
         session.notice?.let { WorkshopNotice(desktopFailureText(it, developerMode)) }
         session.dialogueNotice?.let { WorkshopNotice(desktopFailureText(it, developerMode)) }
         TextButton(onClick = onShowCandidates, modifier = Modifier.padding(horizontal = 10.dp)) {
@@ -759,6 +796,90 @@ private fun WorkshopThread(
                 session.enqueue(submitted, onSaved = { onSubmitted(submitted) })
             },
         )
+    }
+}
+
+private enum class WorkshopAssistantStatus(val label: String, val priority: Int = 0) {
+    UNKNOWN("状态未知"), UNSUPPORTED("需更新电脑端"), SYNCING("正在更新进度"), IDLE("待命"),
+    QUEUED("等待处理", 1), BUILD_QUEUED("等待制作插件", 1),
+    WORKING("正在整理需求", 2), GENERATING("正在制作插件", 2), VALIDATING("正在检查插件", 2),
+    NEEDS_REPLY("等你回复", 3), NEEDS_REVIEW("等你确认方案", 3),
+    CONFIRMED("方案已确认"), BUILT("插件已制作完成"), FAILED("处理失败"), STOPPED("任务已停止"),
+    CANCELLED("任务已取消"), UNAVAILABLE("暂时不可用"), BUILD_UNAVAILABLE("暂时无法制作插件", 2),
+}
+
+private fun workshopAssistantStatus(
+    status: DesktopWorkshopStatus,
+    session: DesktopConversationSession,
+    hasReceipts: Boolean,
+    dialogueSynced: Boolean,
+): WorkshopAssistantStatus {
+    if (status.service != DesktopServiceStatus.CONNECTED) return WorkshopAssistantStatus.UNKNOWN
+    val health = status.health ?: return WorkshopAssistantStatus.UNSUPPORTED
+    if (hasReceipts && !dialogueSynced && health.dialogueReady) {
+        return if (session.dialogueNotice == null) WorkshopAssistantStatus.SYNCING else WorkshopAssistantStatus.UNKNOWN
+    }
+    val progress = session.messages.asReversed().asSequence()
+        .filter { it.delivery == Delivery.RECEIVED }
+        .map { message ->
+            val event = session.dialogueHeads[message.id]
+            when (event?.optString("type")) {
+                "desktop.question" -> WorkshopAssistantStatus.NEEDS_REPLY
+                "desktop.review" -> WorkshopAssistantStatus.NEEDS_REVIEW
+                "desktop.draft" -> WorkshopAssistantStatus.WORKING
+                "desktop.error" -> WorkshopAssistantStatus.FAILED
+                else -> when (event?.optString("state")) {
+                    "running" -> WorkshopAssistantStatus.WORKING
+                    "cancelled" -> WorkshopAssistantStatus.CANCELLED
+                    "confirmed" -> when (session.taskStatuses[message.id]?.status) {
+                        DesktopTaskStatus.READY -> if (health.generationReady) WorkshopAssistantStatus.BUILD_QUEUED
+                            else WorkshopAssistantStatus.BUILD_UNAVAILABLE
+                        DesktopTaskStatus.GENERATING -> WorkshopAssistantStatus.GENERATING
+                        DesktopTaskStatus.VALIDATING -> WorkshopAssistantStatus.VALIDATING
+                        DesktopTaskStatus.BUILT -> WorkshopAssistantStatus.BUILT
+                        DesktopTaskStatus.FAILED -> WorkshopAssistantStatus.FAILED
+                        DesktopTaskStatus.STOPPED -> WorkshopAssistantStatus.STOPPED
+                        DesktopTaskStatus.CANCELLED -> WorkshopAssistantStatus.CANCELLED
+                        null -> WorkshopAssistantStatus.CONFIRMED
+                    }
+                    else -> WorkshopAssistantStatus.QUEUED
+                }
+            }
+        }.maxByOrNull { it.priority } ?: WorkshopAssistantStatus.IDLE
+    return when (progress) {
+        WorkshopAssistantStatus.GENERATING, WorkshopAssistantStatus.VALIDATING ->
+            if (health.generationReady) progress else WorkshopAssistantStatus.BUILD_UNAVAILABLE
+        WorkshopAssistantStatus.BUILD_QUEUED, WorkshopAssistantStatus.BUILD_UNAVAILABLE -> progress
+        else -> if (health.dialogueReady) progress else WorkshopAssistantStatus.UNAVAILABLE
+    }
+}
+
+@Composable
+private fun WorkshopStatusBar(serviceLabel: String, connected: Boolean, assistant: WorkshopAssistantStatus) {
+    val colors = MaterialTheme.colorScheme
+    Surface(color = colors.surfaceVariant, modifier = Modifier.fillMaxWidth()) {
+        Row(
+            Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Box(Modifier.size(7.dp).background(if (connected) colors.primary else colors.outline, CircleShape))
+                Text(serviceLabel, style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
+            }
+            Text(
+                "助手 · ${assistant.label}",
+                modifier = Modifier.weight(1.25f),
+                style = MaterialTheme.typography.labelMedium,
+                color = when (assistant) {
+                    WorkshopAssistantStatus.FAILED, WorkshopAssistantStatus.UNAVAILABLE,
+                    WorkshopAssistantStatus.BUILD_UNAVAILABLE -> colors.error
+                    WorkshopAssistantStatus.NEEDS_REPLY, WorkshopAssistantStatus.NEEDS_REVIEW -> colors.primary
+                    else -> colors.onSurfaceVariant
+                },
+            )
+        }
     }
 }
 
@@ -843,7 +964,14 @@ private fun WorkshopTurn(
                             } else {
                                 DesktopDialogueState(event, message.id in session.rejectedDialogues)
                                 if (event.optString("state") == "confirmed") {
-                                    session.taskStatuses[message.id]?.let { DesktopTaskProgress(it) }
+                                    session.taskStatuses[message.id]?.let { DesktopTaskProgressLabel(it) }
+                                }
+                                if (event.optString("type") == "desktop.error" && event.optString("code") == "MODEL_TIMEOUT") {
+                                    Button(
+                                        enabled = !session.busy && session.link?.blockedReason == null &&
+                                            session.link?.endpoint?.fingerprint == session.project?.fingerprint,
+                                        onClick = { session.submitDialogue(message, event, "phone.retry") },
+                                    ) { Text("重试请求") }
                                 }
                             }
                             if (message.delivery == Delivery.RECEIVED && event?.optString("type") == "desktop.question") {
@@ -927,8 +1055,12 @@ private fun WorkshopAssistantReply(text: String, latest: Boolean) {
 }
 
 @Composable
-private fun DesktopTaskProgress(status: DesktopTaskStatus) {
-    val label = when (status) {
+private fun DesktopTaskProgressLabel(progress: DesktopTaskProgress) {
+    val status = progress.status
+    val environmentError = progress.reason == "ISOLATION_UNAVAILABLE" || progress.buildFailure in setOf(
+        "ISOLATION_UNAVAILABLE", "ISOLATION_CLEANUP_FAILED",
+    )
+    val label = if (environmentError) "电脑端构建环境不可用" else when (status) {
         DesktopTaskStatus.READY -> "等待开始制作插件"
         DesktopTaskStatus.GENERATING -> "正在生成插件"
         DesktopTaskStatus.VALIDATING -> "正在构建并验证插件"
@@ -937,12 +1069,34 @@ private fun DesktopTaskProgress(status: DesktopTaskStatus) {
         DesktopTaskStatus.CANCELLED -> "插件制作已取消"
         DesktopTaskStatus.STOPPED -> "插件制作已停止"
     }
+    val nextStep = when {
+        progress.canRetry -> if (environmentError) {
+            "请在电脑端修复构建环境，再到「项目与交付」点击「重新构建」。"
+        } else {
+            "同一构建或测试错误重复出现。请在电脑端查看并修复问题，再点击「重新构建」。"
+        }
+        environmentError -> "请到电脑端检查 QEMU 和隔离镜像。"
+        progress.reason in setOf("COST_LIMIT", "PROJECT_COST_LIMIT", "COST_BOUND_BREACH") ->
+            "构建预算不足或费用超出预留。请在电脑端核对模型用量和预算。"
+        progress.reason == "TIME_LIMIT" -> "插件制作超过时限。请在电脑端查看任务记录。"
+        progress.reason == "PROCESS_INTERRUPTED" -> "电脑端构建进程中断。请在电脑端查看任务记录。"
+        progress.reason == "REPAIR_LIMIT" -> "自动修复次数已用完。请在电脑端查看构建记录。"
+        progress.reason == "REPEATED_ERROR" -> "同一错误重复出现。请在电脑端查看构建记录。"
+        progress.reason == "MODEL_TIMEOUT" -> "制作插件时模型响应超时。请在电脑端核对模型用量和任务记录。"
+        status in setOf(DesktopTaskStatus.FAILED, DesktopTaskStatus.STOPPED) -> "请在电脑端查看任务记录。"
+        else -> null
+    }
     val colors = MaterialTheme.colorScheme
-    Text(label, color = when (status) {
+    Text(label, color = if (environmentError) colors.error else when (status) {
         DesktopTaskStatus.FAILED, DesktopTaskStatus.STOPPED -> colors.error
         DesktopTaskStatus.CANCELLED -> colors.onSurfaceVariant
         else -> colors.primary
     }, style = MaterialTheme.typography.bodyMedium)
+    nextStep?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+    if (LocalDeveloperMode.current) {
+        val codes = listOfNotNull(progress.reason, progress.buildFailure).distinct()
+        if (codes.isNotEmpty()) Text(codes.joinToString(" · "), style = MaterialTheme.typography.bodySmall)
+    }
 }
 
 @Composable

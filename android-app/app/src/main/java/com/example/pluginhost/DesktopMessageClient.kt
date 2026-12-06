@@ -71,12 +71,20 @@ internal class DesktopPairing(val link: DesktopLink, val credential: DesktopCred
 
 internal data class DesktopReceipt(val id: String, val receivedAt: String)
 
-internal enum class DesktopTaskStatus(val active: Boolean) {
-    READY(true), GENERATING(true), VALIDATING(true),
-    BUILT(false), FAILED(false), CANCELLED(false), STOPPED(false),
+internal enum class DesktopTaskStatus {
+    READY, GENERATING, VALIDATING, BUILT, FAILED, CANCELLED, STOPPED,
 }
 
-internal data class DesktopDialoguePage(val events: JSONObject, val taskStatus: DesktopTaskStatus?)
+internal data class DesktopTaskProgress(
+    val status: DesktopTaskStatus,
+    val reason: String?,
+    val buildFailure: String?,
+    val canRetry: Boolean,
+)
+
+internal data class DesktopDialoguePage(val events: JSONObject, val taskProgress: DesktopTaskProgress?)
+
+internal data class DesktopWorkshopHealth(val dialogueReady: Boolean, val generationReady: Boolean)
 
 internal class DesktopFailure(
     val code: String,
@@ -93,6 +101,28 @@ internal const val MESSAGE_RETRY_WINDOW_MS = 24 * 60 * 60 * 1000L
 
 internal class DesktopMessageClient {
     fun verifyServer(endpoint: DesktopEndpoint) = withPinnedConnection(endpoint) { }
+
+    fun workshopHealth(endpoint: DesktopEndpoint, credential: DesktopCredential): DesktopWorkshopHealth? {
+        val wire = wireRequest(
+            endpoint, "/v1/workshop/status", null, credential.token, credential.id,
+            responseTimeout = 3_000, segmentLength = null,
+        )
+        when (wire.status) {
+            404 -> return null
+            401, 403, 410 -> throw DesktopFailure("PAIRING_REQUIRED")
+            500, 503 -> throw DesktopFailure("INTERNAL_ERROR", retryable = true)
+            200 -> Unit
+            else -> invalidResponse()
+        }
+        val payload = try {
+            JSONObject(wire.json())
+        } catch (_: org.json.JSONException) {
+            invalidResponse()
+        }
+        val dialogueReady = payload.opt("dialogueReady") as? Boolean ?: invalidResponse()
+        val generationReady = payload.opt("generationReady") as? Boolean ?: invalidResponse()
+        return DesktopWorkshopHealth(dialogueReady, generationReady)
+    }
 
     fun pluginCatalog(pairing: DesktopPairing): JSONObject =
         JSONObject(pluginSyncRequest(pairing, PLUGIN_SYNC_PATH).json())
@@ -254,7 +284,10 @@ internal class DesktopMessageClient {
         val taskStatus = headers["x-dialogue-task-status"]?.let { status ->
             DesktopTaskStatus.entries.firstOrNull { it.name.lowercase(Locale.ROOT) == status }
         }
-        return DesktopDialoguePage(response, taskStatus)
+        return DesktopDialoguePage(response, taskStatus?.let {
+            DesktopTaskProgress(it, headers["x-dialogue-task-reason"], headers["x-dialogue-build-failure"],
+                headers["x-dialogue-build-retry"] == "true")
+        })
     }
 
     fun acknowledgeDialogue(

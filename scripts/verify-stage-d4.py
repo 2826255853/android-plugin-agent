@@ -26,6 +26,7 @@ SCRIPTS = Path(__file__).resolve().parent
 D3 = runpy.run_path(str(SCRIPTS / "verify-stage-d3.py"))
 D2 = D3["D2"]
 A5 = runpy.run_path(str(SCRIPTS / "verify-stage-a5.py"))
+register = runpy.run_path(str(SCRIPTS / "verify-dialogue-refresh.py"))["register"]
 APP = A5["APP"]
 Console = D3["A2"]["Console"]
 wait_for = A5["wait_for"]
@@ -179,16 +180,15 @@ def interrupt(phone, fault, receipt):
 def acceptance(phone, home):
     store = TaskStore(home / "tasks")
     fault = home / "reply-fault"
-    codes = []
     phone.launch(developer_mode=True)
     with Console(home, "127.0.0.1", reply_fault=fault, task_store=store.root) as receiver:
         port = receiver.address[1]
         route = f"tcp:{port}"
         phone.adb("reverse", "--no-rebind", route, route)
         try:
-            device_id = A5["pair"](phone, receiver, codes, address=f"https://127.0.0.1:{port}")
+            register(phone, f"https://127.0.0.1:{port}", receiver.pin)
             device, = receiver.command("devices")
-            assert device["deviceId"] == device_id
+            device_id = device["deviceId"]
             phone.open_project("新建项目")
             phone.fill("项目名称", PROJECT_NAME)
             phone.tap("创建")
@@ -212,14 +212,15 @@ def acceptance(phone, home):
             phone.shell("run-as", APP, "sh", "-c", f"'printf tail >> {staged_path(partial)}'")
             assert staged(phone, partial) == raw[:SEGMENT] + b"tail"
             fault.unlink()
-            receiver.stop(*codes)
+            receiver.stop()
 
             with Console(home, "127.0.0.1", port, reply_fault=fault, task_store=store.root) as restarted:
                 phone.launch()
                 phone.open_project(PROJECT_NAME)
-                phone.tap(CANDIDATE)
+                phone.expect("插件包下载中断")
                 phone.tap(CONTINUE)
                 complete = wait_candidate(phone, receipt, "transferred", len(raw))
+                phone.tap(CANDIDATE)
                 phone.expect(COLLECTED)
                 assert ranges(fault, receipt)[-1] == second and staged(phone, complete) == raw
                 for _ in range(2):

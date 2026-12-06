@@ -11,7 +11,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
-from task_runtime import DEFAULT_STORE, digest, encoded
+from task_runtime import DEFAULT_STORE, build_retry_error, digest, encoded
 
 
 DEFAULT_SPEC_STORE = Path(__file__).resolve().parents[1] / "desktop-spec" / "projects"
@@ -50,9 +50,9 @@ def project_history(project_id: str, spec_store: Path, task_store: Path) -> dict
     if database.exists():
         with closing(sqlite3.connect(database)) as db:
             db.row_factory = sqlite3.Row
-            rows = db.execute("SELECT id, project_id, spec_version, spec_sha256, spec_json, status, "
-                              "created_at, updated_at, finished_at FROM tasks WHERE project_id = ? "
-                              "ORDER BY spec_version, created_at, id", (project_id,)).fetchall()
+            rows = db.execute("""SELECT t.*, EXISTS (SELECT 1 FROM confirmation_tasks c WHERE c.task_id = t.id) AS confirmed
+                FROM tasks t WHERE t.project_id = ? ORDER BY t.spec_version, t.created_at, t.id""",
+                              (project_id,)).fetchall()
             for row in rows:
                 task_spec = json.loads(row["spec_json"])
                 version = row["spec_version"]
@@ -82,7 +82,11 @@ def project_history(project_id: str, spec_store: Path, task_store: Path) -> dict
                                           "pluginId": "org.generated." + project_id if package is not None else None,
                                           "pluginVersion": f"{version}.0.0" if package is not None else None,
                                           "packageSha256": artifact.get("sha256") if package is not None else None})
-                item["tasks"].append({"taskId": row["id"], "status": row["status"],
+                current_build = next((build for build in reversed(build_history)
+                                      if build["repairRound"] == row["repair_rounds"]), {})
+                retry_error = build_retry_error(row, confirmed=row["confirmed"], stage=current_build.get("stage"))
+                item["tasks"].append({"taskId": row["id"], "status": row["status"], "stopCode": row["stop_code"],
+                                       "retryBuildId": current_build["buildId"] if retry_error is None else None,
                                        "specSha256": row["spec_sha256"], "createdAt": row["created_at"],
                                        "updatedAt": row["updated_at"], "finishedAt": row["finished_at"],
                                        "builds": build_history})

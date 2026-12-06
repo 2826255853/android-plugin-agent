@@ -19,6 +19,7 @@ object DialogueProtocol {
         "desktop.error" to setOf("code"),
         "phone.answer" to link + spec + "text",
         "phone.cancel" to link,
+        "phone.retry" to link,
         "phone.revise" to link + spec + "text",
         "phone.confirm" to link + spec,
         "phone.reject" to link + spec,
@@ -171,7 +172,9 @@ object DialogueProtocol {
             "desktop.draft" -> "running"
             else -> text(head, "state")
         }
-        if (kind == "phone.cancel") {
+        if (kind == "phone.retry") {
+            checkWire(head.optString("type") == "desktop.error" && head.optString("code") == "MODEL_TIMEOUT", "INVALID_STATE")
+        } else if (kind == "phone.cancel") {
             checkTransition(state, "cancelled")
         } else {
             checkWire(state == if (kind == "phone.answer") "waiting_for_user" else "result_ready", "INVALID_STATE")

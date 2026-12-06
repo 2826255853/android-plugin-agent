@@ -31,6 +31,7 @@ internal data class DesktopCandidate(
     val size get() = receipt.getLong("sizeBytes")
     val expiresAt get() = DialogueProtocol.micros(receipt.getString("expiresAt"))
     val downloadable get() = state == "offered" || state == "interrupted"
+    val resumable get() = downloadable && (state == "interrupted" || requestId != null || offset > 0)
     val pending get() = downloadable || state == "transferred" || state == "verified"
     val deliveryInstall get() = LocalPluginStore.DeliveryInstall(key, receipt.getString("packageSha256"))
 }
