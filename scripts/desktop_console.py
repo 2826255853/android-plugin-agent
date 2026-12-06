@@ -46,10 +46,13 @@ ERRORS = {
     "MODEL_CONFIG_INVALID": "模型或项目预算无效",
 }
 DEVICE_STATUS = {"paired": "已配对", "expired": "已到期", "revoked": "已撤销"}
-BACKGROUND = "#eef3f8"
-INK = "#16283b"
-MUTED = "#50657b"
-ACCENT = "#087868"
+BACKGROUND = "#f8f7fc"
+INK = "#211c36"
+MUTED = "#625c74"
+ACCENT = "#624ae5"
+SURFACE_LOW = "#f4f1fa"
+SURFACE_HIGH = "#eeebf6"
+OUTLINE = "#e5e0f0"
 FONT = "Microsoft YaHei UI"
 
 
@@ -111,7 +114,7 @@ class DesktopConsole:
         self.serial = tk.StringVar(value=os.environ.get("ANDROID_SERIAL", "emulator-5554"))
         self.test_case = tk.StringVar(value=next(iter(TESTS)))
         self.test_state = tk.StringVar(value="就绪")
-        self.root.title("插件工坊 · 电脑测试控制台")
+        self.root.title("插件工坊")
         self.root.geometry("1120x760")
         self.root.minsize(970, 660)
         self.root.configure(background=BACKGROUND)
@@ -131,30 +134,32 @@ class DesktopConsole:
         style.configure("Muted.TLabel", foreground=MUTED)
         style.configure("Section.TLabel", font=(FONT, 12, "bold"))
         style.configure("Code.TLabel", font=("Consolas", 24, "bold"), foreground=ACCENT)
-        style.configure("TButton", padding=(10, 5), background="#ffffff", bordercolor="#c5d1de")
-        style.configure("Accent.TButton", background=ACCENT, foreground="#ffffff", bordercolor=ACCENT)
-        style.map("Accent.TButton", background=[("disabled", "#d4dde6"), ("pressed", "#065b50"), ("active", "#096c5f")],
-                  foreground=[("disabled", "#50657b")])
+        style.configure("TButton", padding=(10, 6), background="#ffffff", bordercolor=OUTLINE)
+        style.map("TButton", background=[("pressed", SURFACE_HIGH), ("active", SURFACE_LOW)])
+        style.configure("Accent.TButton", padding=(11, 6), background=ACCENT, foreground="#ffffff", bordercolor=ACCENT)
+        style.map("Accent.TButton", background=[("disabled", SURFACE_HIGH), ("pressed", "#4f3ac7"), ("active", "#563fd2")],
+                  foreground=[("disabled", MUTED)])
         style.configure("TNotebook", background=BACKGROUND, borderwidth=0, tabmargins=(0, 0, 0, 0))
-        style.configure("TNotebook.Tab", padding=(20, 10), background="#e0e8f1", foreground=MUTED)
+        style.configure("TNotebook.Tab", padding=(18, 10), background=SURFACE_LOW, foreground=MUTED)
         style.map("TNotebook.Tab", background=[("selected", "#ffffff")], foreground=[("selected", ACCENT)])
-        style.configure("Treeview", rowheight=29, background="#ffffff", fieldbackground="#ffffff", bordercolor="#d5dfe9")
-        style.configure("Treeview.Heading", padding=(8, 6), background="#e2eaf2", font=(FONT, 9, "bold"))
-        style.map("Treeview", background=[("selected", "#c5e7df")], foreground=[("selected", "#143a34")])
+        style.configure("Treeview", rowheight=31, background="#ffffff", fieldbackground="#ffffff", bordercolor=OUTLINE)
+        style.configure("Treeview.Heading", padding=(8, 7), background=SURFACE_LOW, font=(FONT, 9, "bold"))
+        style.map("Treeview", background=[("selected", "#ede8ff")], foreground=[("selected", "#3d29a9")])
+        style.configure("TEntry", fieldbackground="#ffffff", bordercolor=OUTLINE, padding=5)
+        style.configure("TCombobox", fieldbackground="#ffffff", background="#ffffff", bordercolor=OUTLINE, padding=4)
 
     def build_ui(self):
-        header = tk.Frame(self.root, bg="#142b40", padx=27, pady=19)
+        header = tk.Frame(self.root, bg=BACKGROUND, padx=27, pady=16)
         header.pack(fill="x")
-        tk.Label(header, text="插件工坊", bg="#142b40", fg="#9ddccf", font=(FONT, 10, "bold")).pack(anchor="w")
-        line = tk.Frame(header, bg="#142b40")
+        line = tk.Frame(header, bg=BACKGROUND)
         line.pack(fill="x", pady=(3, 0))
-        tk.Label(line, text="电脑测试控制台", bg="#142b40", fg="white", font=(FONT, 23, "bold")).pack(side="left")
-        tk.Label(line, textvariable=self.service_state, bg="#24445b", fg="#e1fff8",
-                 padx=14, pady=5, font=(FONT, 10)).pack(side="right")
+        tk.Label(line, text="插件工坊", bg=BACKGROUND, fg=INK, font=(FONT, 20, "bold")).pack(side="left")
+        tk.Label(line, textvariable=self.service_state, bg="#ede8ff", fg="#3d29a9",
+                 padx=12, pady=5, font=(FONT, 9, "bold")).pack(side="right")
         ttk.Label(self.root, textvariable=self.feedback, style="Muted.TLabel", padding=(26, 3, 26, 11),
                   wraplength=850).pack(side="bottom", fill="x")
         self.notebook = ttk.Notebook(self.root)
-        self.notebook.pack(fill="both", expand=True, padx=24, pady=(16, 8))
+        self.notebook.pack(fill="both", expand=True, padx=24, pady=(4, 8))
         for label, create in (
             ("连接与配对", self.connection_page), ("收件箱", self.inbox_page),
             ("项目与交付", self.delivery_page), ("自动化验证", self.tests_page),
