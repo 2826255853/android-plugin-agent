@@ -2,6 +2,12 @@
 
 ## 2026-12-06
 
+- **变更：**修复 Windows 便携包启动器在命令行代码页下解析中文文件名和提示文本而无法启动 GUI 的问题。批处理入口改用 ASCII 启动脚本名，启动前检查 Python/Tk 和二维码依赖；控制台初始化异常现在会弹出错误并写入 `%LOCALAPPDATA%\PluginWorkshop\logs\desktop-console-startup.log`。同步便携包说明并重新生成 ZIP。
+- **原因/影响：**避免启动窗口瞬间关闭且没有可读错误。缺少文件或运行依赖时批处理保留窗口显示检查结果，程序启动异常可从日志定位。
+- **验证：**Python/PowerShell 语法检查、Windows x64 便携包构建、ZIP 解压后从实际 `.bat` 启动并通过桌面窗口截图确认可见、`:app:assembleDebug`、`git diff --check` 均通过。
+
+## 2026-12-06
+
 - **变更：**电脑控制台切换到 Android 插件工坊浅色主题的紫色主色、淡紫灰背景、白色工作区和选中态。新增 Windows x64 便携包构建脚本、包内启动器及用户说明，并在根目录文档补充打包方式和系统工具要求。便携包产物输出到忽略跟踪的 `desktop-release/`。
 - **原因/影响：**桌面控制台与手机端保持一致的视觉语言。最终用户可解压 ZIP 后直接运行，无需另行安装 Python；软件目录需可写，Android SDK、OpenSSL、QEMU 等系统工具仍按功能另行准备。
 - **验证：**Windows PowerShell 打包脚本语法检查、Python 语法检查、内置 Python/Tk/二维码依赖和控制台窗口初始化、ZIP 文件清单及排除生成物校验、`:app:assembleDebug` 和 `git diff --check` 均通过。实际生成 `desktop-release/插件工坊电脑端-win-x64.zip`（约 55 MiB）。

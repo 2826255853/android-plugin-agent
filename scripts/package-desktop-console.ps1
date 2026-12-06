@@ -46,12 +46,19 @@ foreach ($directory in @(
     "plugin-protocol", "message-protocol", "dialogue-protocol",
     "delivery-protocol", "plugin-examples"
 )) {
-    Copy-Item -LiteralPath (Join-Path $repoRoot $directory) -Destination $stage -Recurse
+    $source = Join-Path $repoRoot $directory
+    $destination = Join-Path $stage $directory
+    New-Item -ItemType Directory -Path $destination -Force | Out-Null
+    & robocopy $source $destination /E /XD __pycache__ .gradle build /XF *.pyc /NFL /NDL /NJH /NJS /NC /NS /NP | Out-Null
+    if ($LASTEXITCODE -ge 8) {
+        throw "Failed to copy package source directory $directory (robocopy exit code $LASTEXITCODE)."
+    }
 }
 New-Item -ItemType Directory -Path (Join-Path $stage "desktop-tasks") -Force | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $stage "runtime") -Force | Out-Null
 Copy-Item -Path (Join-Path $pythonPrefix "*") -Destination (Join-Path $stage "runtime") -Recurse -Force
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot "..\desktop-package\启动插件工坊.bat") -Destination $stage
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot "..\desktop-package\desktop_launcher.py") -Destination $stage
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot "..\desktop-package\使用说明.md") -Destination $stage
 
 $runtimePython = Join-Path $stage "runtime\python.exe"
