@@ -1,0 +1,355 @@
+{
+  "cases": {
+    "draft-clarification": {
+      "accounting": {
+        "reservedNanoUsd": 0,
+        "spentNanoUsd": 21600
+      },
+      "candidate": {
+        "acceptanceCriteria": [],
+        "collections": [],
+        "goal": "",
+        "pages": [],
+        "permissions": [],
+        "question": [
+          {
+            "options": [
+              "记录和整理信息",
+              "自动处理重复任务",
+              "查询或展示数据"
+            ],
+            "prompt": "你希望这个插件帮你完成什么？"
+          }
+        ],
+        "reply": null,
+        "storesData": null,
+        "title": "插件需求",
+        "unsupportedItems": [],
+        "workflows": []
+      },
+      "receipt": {
+        "charged_nano_usd": 10800,
+        "error": null,
+        "exact_charge": true,
+        "model": "fixture-v1",
+        "prompt_version": "spec-draft-v6",
+        "request_id": "00000000-0000-0000-0000-000000000003",
+        "reserved_nano_usd": 20428800,
+        "usage": {
+          "cached_input_tokens": 0,
+          "input_tokens": 24,
+          "output_tokens": 12
+        },
+        "usage_uncertain": false,
+        "version": 1
+      },
+      "request": {
+        "messages": [
+          {
+            "role": "system",
+            "sha256": "4587ac1bfcb6ab0f9245b5559f9f606759546f1fa7aa52c44f3148023f8d242c"
+          },
+          {
+            "content": "{\"hostCapabilities\": {\"data.read\": \"读取插件自己声明的数据集合\", \"data.write\": \"写入插件自己声明的数据集合\", \"ui.toast\": \"请求宿主显示简短提示\"}, \"project\": {\"nextSpecVersion\": 1, \"projectId\": \"offline-baseline\"}, \"userMessage\": \"我想做一个插件。\"}",
+            "role": "user"
+          }
+        ],
+        "outputTokens": 2048,
+        "projectId": "offline-baseline",
+        "promptVersion": "spec-draft-v6",
+        "requestId": "00000000-0000-0000-0000-000000000003",
+        "sessionId": "00000000-0000-0000-0000-000000000001",
+        "timeoutSeconds": 15,
+        "version": 1
+      },
+      "validated": {
+        "question": "你希望这个插件帮你完成什么？",
+        "questions": [
+          {
+            "options": [
+              "记录和整理信息",
+              "自动处理重复任务",
+              "查询或展示数据"
+            ],
+            "prompt": "你希望这个插件帮你完成什么？"
+          }
+        ],
+        "specJson": "{\"acceptanceCriteria\": [], \"collections\": [], \"goal\": \"\", \"pages\": [], \"permissions\": [], \"projectId\": \"offline-baseline\", \"schemaVersion\": 1, \"status\": \"draft\", \"storesData\": null, \"title\": \"插件需求\", \"unsupportedItems\": [], \"version\": 1, \"workflows\": []}",
+        "specSha256": "cee9962f3959afbd7b181b2f54c4f13d6323c61ebdef7b2521d7f415dba97525",
+        "specVersion": 1
+      }
+    },
+    "draft-custom-answer": {
+      "accounting": {
+        "reservedNanoUsd": 0,
+        "spentNanoUsd": 32400
+      },
+      "candidate": {
+        "acceptanceCriteria": [],
+        "collections": [],
+        "goal": "记录演示便签。",
+        "pages": [],
+        "permissions": [],
+        "projectId": "offline-baseline",
+        "question": [
+          {
+            "options": [
+              "是，仅保存在本机",
+              "需要账号同步",
+              "不需要保存数据"
+            ],
+            "prompt": "这些内容只保存在这台设备上就可以吗？"
+          }
+        ],
+        "reply": null,
+        "schemaVersion": 1,
+        "status": "draft",
+        "storesData": null,
+        "title": "插件需求",
+        "unsupportedItems": [],
+        "version": 1,
+        "workflows": []
+      },
+      "receipt": {
+        "charged_nano_usd": 10800,
+        "error": null,
+        "exact_charge": true,
+        "model": "fixture-v1",
+        "prompt_version": "spec-draft-v6",
+        "request_id": "00000000-0000-0000-0000-000000000004",
+        "reserved_nano_usd": 20428800,
+        "usage": {
+          "cached_input_tokens": 0,
+          "input_tokens": 24,
+          "output_tokens": 12
+        },
+        "usage_uncertain": false,
+        "version": 1
+      },
+      "request": {
+        "messages": [
+          {
+            "role": "system",
+            "sha256": "4587ac1bfcb6ab0f9245b5559f9f606759546f1fa7aa52c44f3148023f8d242c"
+          },
+          {
+            "content": "{\"hostCapabilities\": {\"data.read\": \"读取插件自己声明的数据集合\", \"data.write\": \"写入插件自己声明的数据集合\", \"ui.toast\": \"请求宿主显示简短提示\"}, \"previousDraft\": {\"acceptanceCriteria\": [], \"collections\": [], \"goal\": \"\", \"pages\": [], \"permissions\": [], \"projectId\": \"offline-baseline\", \"schemaVersion\": 1, \"status\": \"draft\", \"storesData\": null, \"title\": \"插件需求\", \"unsupportedItems\": [], \"version\": 1, \"workflows\": []}, \"project\": {\"nextSpecVersion\": 1, \"projectId\": \"offline-baseline\"}, \"userInput\": {\"inReplyTo\": \"00000000-0000-0000-0000-00000000000a\", \"questions\": [{\"options\": [\"记录和整理信息\", \"自动处理重复任务\", \"查询或展示数据\"], \"prompt\": \"你希望这个插件帮你完成什么？\"}], \"specSha256\": \"cee9962f3959afbd7b181b2f54c4f13d6323c61ebdef7b2521d7f415dba97525\", \"specVersion\": 1, \"text\": \"{\\\"answers\\\":[{\\\"question\\\":0,\\\"selectedOption\\\":null,\\\"customText\\\":\\\"记录演示便签。\\\"}]}\", \"type\": \"phone.answer\"}, \"userMessage\": \"我想做一个插件。\"}",
+            "role": "user"
+          }
+        ],
+        "outputTokens": 2048,
+        "projectId": "offline-baseline",
+        "promptVersion": "spec-draft-v6",
+        "requestId": "00000000-0000-0000-0000-000000000004",
+        "sessionId": "00000000-0000-0000-0000-000000000001",
+        "timeoutSeconds": 15,
+        "version": 1
+      },
+      "validated": {
+        "question": "这些内容只保存在这台设备上就可以吗？",
+        "questions": [
+          {
+            "options": [
+              "是，仅保存在本机",
+              "需要账号同步",
+              "不需要保存数据"
+            ],
+            "prompt": "这些内容只保存在这台设备上就可以吗？"
+          }
+        ],
+        "specJson": "{\"acceptanceCriteria\": [], \"collections\": [], \"goal\": \"记录演示便签。\", \"pages\": [], \"permissions\": [], \"projectId\": \"offline-baseline\", \"schemaVersion\": 1, \"status\": \"draft\", \"storesData\": null, \"title\": \"插件需求\", \"unsupportedItems\": [], \"version\": 1, \"workflows\": []}",
+        "specSha256": "dd92eb5dbd052e9f0b349be38a22c0abdebff83f4cbea9710ac91789ff2bcba2",
+        "specVersion": 1
+      }
+    },
+    "draft-review": {
+      "accounting": {
+        "reservedNanoUsd": 0,
+        "spentNanoUsd": 10800
+      },
+      "candidate": {
+        "acceptanceCriteria": [
+          {
+            "expected": "列表显示该笔记，重启宿主后仍可读取。",
+            "id": "save_note",
+            "scenario": "填写标题后保存笔记"
+          }
+        ],
+        "collections": [
+          {
+            "fields": [
+              {
+                "id": "title",
+                "maxLength": 120,
+                "required": true,
+                "type": "string"
+              },
+              {
+                "id": "body",
+                "maxLength": 5000,
+                "required": false,
+                "type": "string"
+              }
+            ],
+            "id": "notes"
+          }
+        ],
+        "goal": "快速创建并查看保存在本机的简短笔记。",
+        "pages": [
+          {
+            "id": "notes_list",
+            "name": "笔记列表",
+            "purpose": "查看已保存笔记并进入新增操作。"
+          },
+          {
+            "id": "note_editor",
+            "name": "笔记编辑",
+            "purpose": "输入标题和正文并保存笔记。"
+          }
+        ],
+        "permissions": [
+          {
+            "capability": "data.read",
+            "justification": "展示已保存笔记。"
+          },
+          {
+            "capability": "data.write",
+            "justification": "保存用户新建的笔记。"
+          }
+        ],
+        "question": null,
+        "reply": "方案目标\n提供一款离线随手记插件，用于创建、查看和编辑简短便签。\n\n页面与操作\n主页面展示便签列表，并提供新建入口。编辑页面提供标题和正文输入，支持保存与取消。用户可以打开列表项继续编辑，也可以删除不再需要的便签。\n\n数据与保存\n便签标题和正文保存在本机，应用关闭或重启后仍可读取。插件不请求额外设备权限，也不上传便签内容。\n\n边界行为\n空标题按普通文本处理，空列表显示创建提示。取消编辑不覆盖已保存内容，删除前由界面明确触发。",
+        "storesData": true,
+        "title": "Quick Notes",
+        "unsupportedItems": [],
+        "workflows": [
+          {
+            "id": "create_note",
+            "steps": [
+              "输入标题和正文",
+              "保存",
+              "返回列表并看到新笔记"
+            ],
+            "trigger": "用户点击新增笔记"
+          }
+        ]
+      },
+      "receipt": {
+        "charged_nano_usd": 10800,
+        "error": null,
+        "exact_charge": true,
+        "model": "fixture-v1",
+        "prompt_version": "spec-draft-v6",
+        "request_id": "00000000-0000-0000-0000-000000000002",
+        "reserved_nano_usd": 20428800,
+        "usage": {
+          "cached_input_tokens": 0,
+          "input_tokens": 24,
+          "output_tokens": 12
+        },
+        "usage_uncertain": false,
+        "version": 1
+      },
+      "request": {
+        "messages": [
+          {
+            "role": "system",
+            "sha256": "4587ac1bfcb6ab0f9245b5559f9f606759546f1fa7aa52c44f3148023f8d242c"
+          },
+          {
+            "content": "{\"hostCapabilities\": {\"data.read\": \"读取插件自己声明的数据集合\", \"data.write\": \"写入插件自己声明的数据集合\", \"ui.toast\": \"请求宿主显示简短提示\"}, \"project\": {\"nextSpecVersion\": 1, \"projectId\": \"offline-baseline\"}, \"userMessage\": \"Save short notes locally with a list and editor. Keep notes after restart.\"}",
+            "role": "user"
+          }
+        ],
+        "outputTokens": 2048,
+        "projectId": "offline-baseline",
+        "promptVersion": "spec-draft-v6",
+        "requestId": "00000000-0000-0000-0000-000000000002",
+        "sessionId": "00000000-0000-0000-0000-000000000001",
+        "timeoutSeconds": 15,
+        "version": 1
+      },
+      "validated": {
+        "specJson": "{\"acceptanceCriteria\": [{\"expected\": \"列表显示该笔记，重启宿主后仍可读取。\", \"id\": \"save_note\", \"scenario\": \"填写标题后保存笔记\"}], \"collections\": [{\"fields\": [{\"id\": \"title\", \"maxLength\": 120, \"required\": true, \"type\": \"string\"}, {\"id\": \"body\", \"maxLength\": 5000, \"required\": false, \"type\": \"string\"}], \"id\": \"notes\"}], \"goal\": \"快速创建并查看保存在本机的简短笔记。\", \"pages\": [{\"id\": \"notes_list\", \"name\": \"笔记列表\", \"purpose\": \"查看已保存笔记并进入新增操作。\"}, {\"id\": \"note_editor\", \"name\": \"笔记编辑\", \"purpose\": \"输入标题和正文并保存笔记。\"}], \"permissions\": [{\"capability\": \"data.read\", \"justification\": \"展示已保存笔记。\"}, {\"capability\": \"data.write\", \"justification\": \"保存用户新建的笔记。\"}], \"projectId\": \"offline-baseline\", \"schemaVersion\": 1, \"status\": \"draft\", \"storesData\": true, \"title\": \"Quick Notes\", \"unsupportedItems\": [], \"version\": 1, \"workflows\": [{\"id\": \"create_note\", \"steps\": [\"输入标题和正文\", \"保存\", \"返回列表并看到新笔记\"], \"trigger\": \"用户点击新增笔记\"}]}",
+        "specSha256": "cb00c18b5183ece5bcd97dadfd4cd584bf60f42e2aa525949ad174bbe542a974",
+        "specVersion": 1,
+        "summary": "方案目标\n提供一款离线随手记插件，用于创建、查看和编辑简短便签。\n\n页面与操作\n主页面展示便签列表，并提供新建入口。编辑页面提供标题和正文输入，支持保存与取消。用户可以打开列表项继续编辑，也可以删除不再需要的便签。\n\n数据与保存\n便签标题和正文保存在本机，应用关闭或重启后仍可读取。插件不请求额外设备权限，也不上传便签内容。\n\n边界行为\n空标题按普通文本处理，空列表显示创建提示。取消编辑不覆盖已保存内容，删除前由界面明确触发。"
+      }
+    },
+    "repair-patch": {
+      "accounting": {
+        "reservedNanoUsd": 0,
+        "spentNanoUsd": 43200
+      },
+      "candidate": {
+        "patches": [
+          {
+            "expectedChecks": [
+              "resource_integrity"
+            ],
+            "expectedSha256": "77f5eec38c5ef075e11892244ccf9e249d82937e07401398df98319568775a17",
+            "path": "app.js",
+            "plan": "Return the current template source as a deterministic fixture patch.",
+            "replacement": "\"use strict\";\n\n/* deterministic mock repair */\n",
+            "specRef": {
+              "id": "save_note",
+              "type": "acceptanceCriteria"
+            }
+          }
+        ],
+        "version": "plugin-development-v1"
+      },
+      "receipt": {
+        "charged_nano_usd": 10800,
+        "error": null,
+        "exact_charge": true,
+        "model": "fixture-v1",
+        "prompt_version": "plugin-development-v1",
+        "request_id": "00000000-0000-0000-0000-000000000005",
+        "reserved_nano_usd": 20428800,
+        "usage": {
+          "cached_input_tokens": 0,
+          "input_tokens": 24,
+          "output_tokens": 12
+        },
+        "usage_uncertain": false,
+        "version": 1
+      },
+      "request": {
+        "messages": [
+          {
+            "role": "system",
+            "sha256": "46293dd34bfbca61f14f680460f510426713ea91eefc2f61eda8dc5da5d50545"
+          },
+          {
+            "content": "{\"version\":\"plugin-development-request-v1\",\"spec\":{\"acceptanceCriteria\":[{\"expected\":\"列表显示该笔记，重启宿主后仍可读取。\",\"id\":\"save_note\",\"scenario\":\"填写标题后保存笔记\"}],\"collections\":[{\"fields\":[{\"id\":\"title\",\"maxLength\":120,\"required\":true,\"type\":\"string\"},{\"id\":\"body\",\"maxLength\":5000,\"required\":false,\"type\":\"string\"}],\"id\":\"notes\"}],\"goal\":\"快速创建并查看保存在本机的简短笔记。\",\"pages\":[{\"id\":\"notes_list\",\"name\":\"笔记列表\",\"purpose\":\"查看已保存笔记并进入新增操作。\"},{\"id\":\"note_editor\",\"name\":\"笔记编辑\",\"purpose\":\"输入标题和正文并保存笔记。\"}],\"permissions\":[{\"capability\":\"data.read\",\"justification\":\"展示已保存笔记。\"},{\"capability\":\"data.write\",\"justification\":\"保存用户新建的笔记。\"}],\"projectId\":\"offline-baseline\",\"schemaVersion\":1,\"status\":\"confirmed\",\"storesData\":true,\"title\":\"Quick Notes\",\"unsupportedItems\":[],\"version\":1,\"workflows\":[{\"id\":\"create_note\",\"steps\":[\"输入标题和正文\",\"保存\",\"返回列表并看到新笔记\"],\"trigger\":\"用户点击新增笔记\"}]},\"failure\":{\"stage\":\"validating\",\"code\":\"ISOLATION_WORKLOAD_FAILED\",\"path\":\"app.js\",\"check\":\"isolated_build\"},\"allowedPaths\":[\"app.js\"],\"expectedChecks\":[\"confirmed_spec_binding\",\"manifest_contract\",\"resource_integrity\",\"local_resource_references\",\"page_structure\",\"field_limits\",\"package_roundtrip\"],\"files\":{\"app.js\":{\"sha256\":\"77f5eec38c5ef075e11892244ccf9e249d82937e07401398df98319568775a17\",\"content\":\"\\\"use strict\\\";\\n\"}}}",
+            "role": "user"
+          }
+        ],
+        "outputTokens": 2048,
+        "projectId": "offline-baseline",
+        "promptVersion": "plugin-development-v1",
+        "requestId": "00000000-0000-0000-0000-000000000005",
+        "sessionId": "00000000-0000-0000-0000-000000000001",
+        "timeoutSeconds": 30,
+        "version": 1
+      },
+      "validated": [
+        {
+          "content": "\"use strict\";\n\n/* deterministic mock repair */\n",
+          "expectedChecks": [
+            "resource_integrity"
+          ],
+          "expectedSha256": "77f5eec38c5ef075e11892244ccf9e249d82937e07401398df98319568775a17",
+          "path": "app.js",
+          "plan": "Return the current template source as a deterministic fixture patch.",
+          "specRef": {
+            "id": "save_note",
+            "type": "acceptanceCriteria"
+          }
+        }
+      ]
+    }
+  },
+  "version": 1
+}
