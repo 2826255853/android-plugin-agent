@@ -26,6 +26,7 @@ from task_runtime import DEFAULT_STORE, FILE_BYTES, TaskError, TaskStore, digest
 from model_boundary import Config, MAX_PROJECT_BUDGET, MODELS, MockProvider
 from openai_model import OpenAIProvider
 from relay_model import RelayProvider
+from workflows.patch import DEFAULT_GENERATION_WORKFLOW, GENERATION_WORKFLOWS, PatchWorkflow, PatchWorkflowError
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -594,6 +595,8 @@ def main() -> int:
     run_parser.add_argument("--qemu", type=Path, required=True)
     run_parser.add_argument("--image", type=Path, required=True)
     run_parser.add_argument("--provider", choices=sorted(MODELS), default="mock")
+    run_parser.add_argument("--generation-workflow", choices=GENERATION_WORKFLOWS, default=DEFAULT_GENERATION_WORKFLOW,
+                            help="initial and repair patch workflow (default: %(default)s)")
     commands.add_parser("export").add_argument("task_id")
     args = parser.parse_args()
     try:
@@ -601,15 +604,20 @@ def main() -> int:
         if args.command == "run":
             from plugin_repair import RepairCoordinator
 
+            patch_workflow = PatchWorkflow(args.generation_workflow)
             isolation = SandboxConfig.load(args.qemu.resolve(), args.image.resolve())
             pipeline = GenerationPipeline(store, isolation, scratch=store.root / "isolation-runs")
             providers = {"mock": MockProvider, "openai": OpenAIProvider, "kakou": RelayProvider}
             config = Config(args.provider, MODELS[args.provider], MAX_PROJECT_BUDGET)
-            result = RepairCoordinator(store, config, providers[args.provider](), pipeline).run(args.task_id)
+            result = RepairCoordinator(store, config, providers[args.provider](), pipeline,
+                                       patch_workflow=patch_workflow).run(args.task_id)
         else:
             result = {"ok": True, "taskId": args.task_id, "path": str(store.export_build(args.task_id)), "deliverable": False}
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0 if result["ok"] else 2
+    except PatchWorkflowError as error:
+        print(json.dumps({"ok": False, "code": str(error), "deliverable": False}), file=sys.stderr)
+        return 2
     except (TaskError, ValueError, OSError, sqlite3.Error):
         print(json.dumps({"ok": False, "code": "INPUT_OR_STORE_ERROR", "deliverable": False}), file=sys.stderr)
         return 2

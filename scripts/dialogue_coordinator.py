@@ -9,11 +9,12 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from uuid import UUID, uuid4
 
-from dialogue_draft import DRAFT_PROMPT_VERSION, check_draft, draft_input
+from dialogue_draft import DRAFT_PROMPT_VERSION, check_draft
 from dialogue_protocol import WINDOW, check_submission, check_transition, state_of, strict_object, validate
 from message_protocol import MAX_REQUEST_BYTES, PROJECT_ID, ProtocolError
 from model_boundary import MAX_CLARIFICATIONS, MAX_OUTPUT_TOKENS, MOCK_MODEL, MODELS, Config, ModelBoundary, ModelError, MockProvider, RATES, Request
 from spec_workflow import SPEC_DIRECTORY, SpecError, load_json, next_version, save_confirmed, spec_json
+from workflows.draft import DEFAULT_DRAFT_WORKFLOW, DraftWorkflow
 
 
 def timestamp():
@@ -39,7 +40,8 @@ DEFAULT_MODEL_CONFIG = Config("mock", MOCK_MODEL, 25_000_000)
 
 class DialogueCoordinator:
     def __init__(self, inbox, provider=None, *, providers=None, config=DEFAULT_MODEL_CONFIG, spec_store=SPEC_DIRECTORY / "projects",
-                 task_store=None, task_max_cost_micros=1_000_000):
+                 task_store=None, task_max_cost_micros=1_000_000, draft_workflow=DEFAULT_DRAFT_WORKFLOW):
+        self.draft_workflow = DraftWorkflow(draft_workflow)
         self.database = inbox.database
         self.lock = inbox.database_lock
         self.changed = threading.Event()
@@ -299,7 +301,7 @@ class DialogueCoordinator:
                     AND direction = 'phone' AND json_extract(payload, '$.type') IN ('phone.answer', 'phone.revise')
                 ORDER BY sequence DESC LIMIT 1
             """, key).fetchone()
-            request_input = draft_input(row["body"], key[1], version)
+            previous_spec = user_input = None
             if latest_phone is not None:
                 phone_event = json.loads(latest_phone["payload"])
                 linked = self.database.execute("""
@@ -324,10 +326,7 @@ class DialogueCoordinator:
                     user_input["questions"] = question_event.get("questions", [
                         {"prompt": question_event.get("question", ""), "options": []}
                     ])
-                request_input = draft_input(
-                    row["body"], key[1], version,
-                    previous_spec=json.loads(draft["specJson"]), user_input=user_input,
-                )
+                previous_spec = json.loads(draft["specJson"])
             calls = self.database.execute("""
                 SELECT COUNT(*) FROM dialogue_model_calls WHERE device_id = ? AND project_id = ? AND session_id = ?
             """, key).fetchone()[0]
@@ -336,6 +335,9 @@ class DialogueCoordinator:
                 return key, None
             model_provider = row["model_provider"] or self.config.provider
             model_config = Config(model_provider, MODELS[model_provider], self.config.budget_nano_usd)
+            request_input = self.draft_workflow.prepare(
+                row["body"], key[1], version, previous_spec=previous_spec, user_input=user_input,
+            )
             request = Request(uuid4(), key[1], UUID(key[2]), request_input,
                               timeout_seconds=30 if model_provider == "kakou" else 15,
                               output_tokens=MAX_OUTPUT_TOKENS, prompt_version=DRAFT_PROMPT_VERSION)
@@ -375,10 +377,11 @@ class DialogueCoordinator:
             provider = self.providers[provider_name]
             if isinstance(provider, type):
                 provider = provider()
-            result = ModelBoundary(
+            boundary = ModelBoundary(
                 Config(provider_name, MODELS[provider_name], self.config.budget_nano_usd),
                 provider,
-            ).call(request, cancellation, pre_reserved=True)
+            )
+            result = self.draft_workflow.invoke(boundary, request, cancellation)
             candidate, receipt, error = result.candidate, result.receipt, result.receipt.error
         except ModelError as failure:
             error = failure.code

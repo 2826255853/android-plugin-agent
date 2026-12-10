@@ -221,7 +221,7 @@ def verify_review(phone, review, decision, check_fields=False):
     observed = set()
     for _ in range(10):
         observed.update(" ".join(node.get("text", "").split()) for node in nodes)
-        if decision in observed:
+        if decision in observed and set(expected) <= observed:
             break
         phone.shell("input", "swipe", x, str(bottom - 60), x, str(top + 60), "400")
         nodes = phone.nodes()

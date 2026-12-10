@@ -92,7 +92,7 @@ def confirm_on_phone(phone, home, store, message, review):
     assert review["projectId"] == json.loads(review["specJson"])["projectId"] == project
     assert review["sessionId"] == message["id"]
     assert not (store / project).exists()
-    B6["verify_review"](phone, review, "确认此规格", check_fields=True)
+    B6["verify_review"](phone, review, "执行并自动构建", check_fields=True)
     receipt = latest(home, message, "desktop.status", after=review["sequence"])
     event = events(home, message, "phone")[-1]
     assert event["type"] == "phone.confirm"

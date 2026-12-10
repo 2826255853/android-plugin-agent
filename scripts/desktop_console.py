@@ -26,6 +26,8 @@ from model_boundary import MODELS
 from plugin_delivery import DeliveryError, export_artifact
 from project_history import DEFAULT_SPEC_STORE, project_history, project_ids
 from task_runtime import DEFAULT_STORE, TaskStore
+from workflows.draft import DEFAULT_DRAFT_WORKFLOW, DRAFT_WORKFLOWS
+from workflows.patch import DEFAULT_GENERATION_WORKFLOW, GENERATION_WORKFLOWS
 
 SCRIPTS = Path(__file__).resolve().parent
 ROOT = SCRIPTS.parent
@@ -46,6 +48,8 @@ ERRORS = {
     "DELIVERY_NOT_FOUND": "找不到该候选包",
     "DELIVERY_DESTINATION_EXISTS": "目标文件已存在，请选择新的文件名",
     "MODEL_CONFIG_INVALID": "模型或项目预算无效",
+    "DRAFT_WORKFLOW_DEPENDENCY_MISSING": "请先安装 scripts/requirements-desktop-console.txt 中的桌面依赖",
+    "GENERATION_WORKFLOW_DEPENDENCY_MISSING": "请先安装 scripts/requirements-desktop-console.txt 中的桌面依赖",
 }
 DEVICE_STATUS = {"paired": "已配对", "expired": "已到期", "revoked": "已撤销"}
 BACKGROUND = "#f8f7fc"
@@ -101,6 +105,8 @@ class DesktopConsole:
         self.address = tk.StringVar(value="127.0.0.1")
         self.port = tk.StringVar(value="8443")
         self.provider = tk.StringVar(value="mock")
+        self.draft_workflow = tk.StringVar(value=DEFAULT_DRAFT_WORKFLOW)
+        self.generation_workflow = tk.StringVar(value=DEFAULT_GENERATION_WORKFLOW)
         self.budget = tk.StringVar()
         self.host_update_apk = tk.StringVar()
         self.endpoint = tk.StringVar(value="—")
@@ -257,6 +263,11 @@ class DesktopConsole:
             self.button(row, "选择 APK", self.choose_host_update),
         ))
         row = self.bar(page)
+        self.connection_controls.extend((
+            self.field(row, "草案工作流", self.draft_workflow, 12, choices=DRAFT_WORKFLOWS, readonly=True),
+            self.field(row, "生成与修复工作流", self.generation_workflow, 12, choices=GENERATION_WORKFLOWS, readonly=True),
+        ))
+        row = self.bar(page)
         self.copy_field(row, "电脑地址", self.endpoint, 25)
         self.copy_field(row, "Android 地址", self.phone_endpoint, 25)
         self.button(row, "显示连接二维码", self.show_connection_qr, receiver=True)
@@ -358,8 +369,7 @@ class DesktopConsole:
         for control in self.running_buttons:
             control.configure(state="normal" if running else "disabled")
         for control in self.connection_controls:
-            state = "disabled" if self.active or busy else "readonly" if control == self.connection_controls[2] else "normal"
-            control.configure(state=state)
+            control.state(["disabled" if self.active or busy else "!disabled"])
         self.start_button.configure(state="disabled" if self.active or busy else "normal")
         has_pending = self.selected(self.pending_tree) in self.pending
         for button in (self.approve_button, self.reject_button):
@@ -402,8 +412,11 @@ class DesktopConsole:
             self.feedback.set("项目预算须为整数，真实模型必须明确填写预算")
             return
         apk = self.host_update_apk.get().strip()
+        draft_workflow = self.draft_workflow.get()
+        generation_workflow = self.generation_workflow.get()
         self.submit("启动接收服务",
-                    lambda: self.start_receiver(bind, port, provider, budget, Path(apk) if apk else None),
+                    lambda: self.start_receiver(bind, port, provider, budget, Path(apk) if apk else None,
+                                                draft_workflow, generation_workflow),
                     self.started)
 
     def choose_host_update(self):
@@ -411,9 +424,11 @@ class DesktopConsole:
         if apk:
             self.host_update_apk.set(apk)
 
-    def start_receiver(self, bind, port, provider, budget, host_update_apk):
+    def start_receiver(self, bind, port, provider, budget, host_update_apk, draft_workflow=DEFAULT_DRAFT_WORKFLOW,
+                       generation_workflow=DEFAULT_GENERATION_WORKFLOW):
         context = running_receiver(bind, port, model_provider=provider, model_budget_nano_usd=budget,
-                                   generation_task_store=self.task_store, host_update_apk=host_update_apk)
+                                   generation_task_store=self.task_store, host_update_apk=host_update_apk,
+                                   draft_workflow=draft_workflow, generation_workflow=generation_workflow)
         self.server = context.__enter__()
         self.receiver_context = context
         return self.server.server_address, self.server.receiver.fingerprint
@@ -594,7 +609,8 @@ class DesktopConsole:
         self.launch_test(f'隔离构建 · {build["projectId"]} · 规格 v{build["specVersion"]}',
                          self.python_command("plugin_generation.py", "--store", str(self.task_store), "run",
                                              build["taskId"], "--qemu", str(qemu), "--image", str(image),
-                                             "--provider", self.provider.get()))
+                                             "--provider", self.provider.get(),
+                                             "--generation-workflow", self.generation_workflow.get()))
 
     def retry_build(self):
         build = self.builds.get(self.selected(self.build_tree), {})

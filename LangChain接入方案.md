@@ -28,6 +28,32 @@
 
 一次模型请求只走一个实现。关闭链级自动重试和模型自动切换。超时后沿用项目的显式重试与恢复规则，由业务层决定是否可以创建新的调用记录。CLI 的独立 smoke 调用使用模型边界自己的账本，只有已成功预留的业务请求才传 `pre_reserved=True`。
 
+### 阶段 2 草案链试点
+
+电脑接收服务启动时选择 `legacy` 或 `langchain`，默认 `legacy`。在「连接与配对」里通过「草案工作流」选择，或给 `desktop_receiver.py start` 传 `--draft-workflow langchain`。命令行 `status` 中的 `draftWorkflow` 显示当前实现。停止服务后可用另一种实现重启，继续处理同一数据库中的会话。恢复时按原请求 ID 核对已预留或已派发的请求，可能已发生的调用进入原核账流程。
+
+`langchain` 使用 [草案工作流](scripts/workflows/draft.py) 中的两个 `RunnableLambda`。`draft.prepare` 复用 `draft_input` 生成原 `spec-draft-v6` 输入。协调器提交请求和预算预留、登记派发后，`draft.invoke` 调用一次 `ModelBoundary.call`。调用返回后由协调器校验草案、结算并发布事件。两个步骤都显式关闭 LangSmith 跟踪。
+
+在安装锁定桌面依赖的 Python 3.12 环境运行 `python scripts/verify-langchain-draft.py -v`。用相同合成输入对照完整请求、草案、事件序号、错误码和 SQLite 账务字段。用例覆盖多题与自定义回答、方案修订、旧版确认被拒绝、重复提交、超时、取消、无效草案和接收进程派发后退出。回放计数每个请求的模型调用及最终结算，并验证设置跟踪环境变量时未启动 LangSmith 跟踪。
+
+### 阶段 3 生成与修复
+
+电脑控制台的「生成与修复工作流」同时用于接收服务自动制作和「隔离构建」手动入口。命令行用 `desktop_receiver.py start --generation-workflow langchain` 或 `plugin_generation.py run <taskId> --generation-workflow langchain` 选择。接收服务的 `status` 显示 `generationWorkflow`。默认 `legacy`，可独立于「草案工作流」切换。停止服务后可用另一种实现重启，继续读取同一任务库。
+
+通用规格的首轮生成和有限修复共用 [补丁工作流](scripts/workflows/patch.py) 的 `patch.prepare` 与 `patch.invoke`。`patch.prepare` 将已确认规格、允许修改的文件、原文件内容及 SHA-256 和检查结果序列化为原请求格式。任务账本预留预算后，`patch.invoke` 通过 `ModelBoundary.call` 调用一次 `plugin-development-v1` 模型。调用回执由任务账本结算。补丁校验器检查规格引用、允许路径与原文件哈希后才提交修订。两个 Runnable 均关闭 LangSmith 跟踪。
+
+精确匹配的模板仍直接生成，只有可修复的失败才触发补丁。原任务认领、修复轮次、预算和停止条件适用于两个实现。手机确认后按原确认事件绑定任务，成功构建后按原交付目标发布，用户在 Android 宿主内审阅并确认导入。
+
+在安装锁定依赖的 Python 3.12 环境执行以下检查。补丁回归对比完整请求、账务和成功产物哈希，检查越界路径、过期哈希、费用不足及手动 CLI。模拟器回归用 mock 在首次生成中加入语法错误，验证实际隔离构建失败后一次修复成功，并核对 Android 导入的源码。
+
+```powershell
+python scripts/verify-langchain-patch.py -v
+python scripts/verify-stage-c2.py
+python scripts/verify-stage-c3.py
+python scripts/verify-stage-c6.py
+python scripts/verify-automatic-delivery.py --serial emulator-5554 --langchain-repair
+```
+
 ## 目标运行时与节点
 
 建议在 `scripts/workflows/` 增设 `runtime.py` 和 `graph.py`。前者接收已鉴权的业务事件，定位运行实例并唤醒执行器；后者定义节点和条件边。`draft.py`、`patch.py` 只组织一次模型步骤。接收线程可以继续轮询持久队列，图的输入是已提交的事件引用。HTTP 拉取、状态查询和 GUI 刷新都读取现有协议视图，查询不会推进图。

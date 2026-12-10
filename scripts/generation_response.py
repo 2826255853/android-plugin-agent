@@ -81,7 +81,8 @@ def validate_response(candidate: dict[str, Any], spec: dict[str, Any], allowed_p
         if kind not in SPEC_REFERENCE_TYPES or not isinstance(identifier, str) or identifier not in spec_items[kind]:
             raise PatchError("PATCH_SPEC_REFERENCE_INVALID")
         if not isinstance(path, str) or path not in allowed_paths:
-            raise PatchError("PATCH_PATH_NOT_ALLOWED", path if isinstance(path, str) else None)
+            # Failure records accept workspace paths only. Never pass the rejected path to them.
+            raise PatchError("PATCH_PATH_NOT_ALLOWED")
         if path in seen:
             raise PatchError("PATCH_RESPONSE_INVALID", path)
         seen.add(path)

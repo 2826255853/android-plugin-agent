@@ -1,7 +1,11 @@
 param(
     [ValidateRange(1, 65535)]
     [int]$Port = 8443,
-    [switch]$List
+    [ValidateSet('legacy', 'langchain')]
+    [string]$DraftWorkflow = 'legacy',
+    [switch]$List,
+    [ValidateSet('legacy', 'langchain')]
+    [string]$GenerationWorkflow = 'legacy'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -61,5 +65,5 @@ if ($mode -eq '1') {
 
 $receiver = Join-Path $PSScriptRoot 'desktop_receiver.py'
 Write-Host 'Use the address and certificate fingerprint below on Android. Type pair to display a pairing code.'
-& python $receiver start --bind $address --port $Port
+& python $receiver start --bind $address --port $Port --draft-workflow $DraftWorkflow.ToLowerInvariant() --generation-workflow $GenerationWorkflow.ToLowerInvariant()
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

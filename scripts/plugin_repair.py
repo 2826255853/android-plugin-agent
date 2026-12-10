@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import threading
-import time
 from math import ceil
 from uuid import UUID
 
@@ -14,21 +13,22 @@ from model_boundary import (
     ModelBoundary, ModelError, Request,
 )
 from plugin_generation import GenerationPipeline, STATIC_CHECKS, _profile, _template_id, generate_files
-from task_runtime import TaskError, TaskStore, encoded
+from task_runtime import TaskError, TaskStore
+from workflows.patch import PatchWorkflow
 
 
 class RepairCoordinator:
     def __init__(self, store: TaskStore, provider_config: Config, provider,
                  pipeline: GenerationPipeline, *, output_tokens: int = MAX_OUTPUT_TOKENS,
-                 timeout_seconds: int = 30) -> None:
+                 timeout_seconds: int = 30, patch_workflow: PatchWorkflow | None = None) -> None:
         self.store = store
         self.config = provider_config
-        self.provider = provider
         self.pipeline = pipeline
         self.output_tokens = output_tokens
         self.timeout_seconds = timeout_seconds
         self.boundary = ModelBoundary(provider_config, provider)
         self.patch_coordinator = GenerationPatchCoordinator(store)
+        self.patch_workflow = patch_workflow if patch_workflow is not None else PatchWorkflow()
 
     def run(self, task_id: str) -> dict:
         while True:
@@ -102,8 +102,10 @@ class RepairCoordinator:
                        "path": applied.get("path"), "check": applied.get("check")}
 
     def _request_patch(self, task_id: str, failure: dict) -> dict:
-        task = self.store.inspect(task_id)
-        spec = self.store.tool(task_id, "read_spec", {})["result"]["spec"]
+        read_spec = self.store.tool(task_id, "read_spec", {})
+        if not read_spec["ok"]:
+            return {"ok": False, "callId": None, "code": read_spec["code"]}
+        spec = read_spec["result"]["spec"]
         _profile(spec)
         names = sorted(set(generate_files(spec)) - {"manifest.json"})
         files = {}
@@ -111,15 +113,7 @@ class RepairCoordinator:
             read = self.store.tool(task_id, "read_file", {"path": name})
             if read["ok"]:
                 files[name] = {"sha256": read["result"]["sha256"], "content": read["result"]["content"]}
-        request_payload = {
-            "version": "plugin-development-request-v1",
-            "spec": spec,
-            "failure": {key: failure.get(key) for key in ("stage", "code", "path", "check")},
-            "allowedPaths": names,
-            "expectedChecks": list(STATIC_CHECKS),
-            "files": files,
-        }
-        input_text = json.dumps(request_payload, ensure_ascii=False, separators=(",", ":"))
+        input_text = self.patch_workflow.prepare(spec, failure, names, STATIC_CHECKS, files)
         try:
             if len(input_text.encode("utf-8")) > MAX_INPUT_BYTES:
                 return {"ok": False, "callId": None, "code": "MODEL_INPUT_TOO_LARGE"}
@@ -154,7 +148,7 @@ class RepairCoordinator:
         watcher = threading.Thread(target=watch_task, daemon=True)
         watcher.start()
         try:
-            result = self.boundary.call(request, cancelled, pre_reserved=True)
+            result = self.patch_workflow.invoke(self.boundary, request, cancelled)
         except ModelError as error:
             self.store.mark_model_call_uncertain(task_id, call_id, error.code)
             return {"ok": False, "uncertain": True, "callId": call_id, "code": error.code}

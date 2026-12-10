@@ -13,6 +13,7 @@ from plugin_delivery import DeliveryError
 from plugin_generation import GenerationPipeline
 from plugin_repair import RepairCoordinator
 from relay_model import RelayProvider
+from workflows.patch import PatchWorkflow
 
 
 DEFAULT_RUNTIME = Path.home() / "AppData" / "Local" / "AndroidPluginAgent-C4"
@@ -21,13 +22,14 @@ DEFAULT_RUNTIME = Path.home() / "AppData" / "Local" / "AndroidPluginAgent-C4"
 class AutomaticGeneration:
     def __init__(self, store, model_config: Config, *, fingerprint: str, publish_delivery,
                  runtime: Path = DEFAULT_RUNTIME,
-                 poll_seconds: float = 1.0):
+                 poll_seconds: float = 1.0, patch_workflow: PatchWorkflow | None = None):
         self.store = store
         self.model_config = model_config
         self.fingerprint = fingerprint
         self.publish_delivery = publish_delivery
         self.runtime = Path(runtime)
         self.poll_seconds = poll_seconds
+        self.patch_workflow = patch_workflow if patch_workflow is not None else PatchWorkflow()
         self.stopped = threading.Event()
         self.wake = threading.Event()
         self.environment_unavailable = False
@@ -56,7 +58,8 @@ class AutomaticGeneration:
         pipeline = GenerationPipeline(self.store, isolation, scratch=self.store.root / "isolation-runs")
         providers = {"mock": MockProvider, "openai": OpenAIProvider, "kakou": RelayProvider}
         coordinator = RepairCoordinator(self.store, self.model_config,
-                                        providers[self.model_config.provider](), pipeline)
+                                        providers[self.model_config.provider](), pipeline,
+                                        patch_workflow=self.patch_workflow)
         result = coordinator.run(task_id)
         if not result.get("ok"):
             print(f"automatic generation {task_id}: {result.get('code', 'BUILD_FAILED')}", file=sys.stderr, flush=True)
