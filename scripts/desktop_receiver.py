@@ -36,6 +36,8 @@ from message_protocol import (
 from dialogue_coordinator import DEFAULT_MODEL_CONFIG, DialogueCoordinator
 from workflows.draft import DEFAULT_DRAFT_WORKFLOW, DRAFT_WORKFLOWS, DraftWorkflowError
 from workflows.patch import DEFAULT_GENERATION_WORKFLOW, GENERATION_WORKFLOWS, PatchWorkflow, PatchWorkflowError
+from workflows.dialogue_graph import (DEFAULT_DIALOGUE_WORKFLOW, DIALOGUE_WORKFLOWS,
+                                      DialogueGraphError)
 from automatic_generation import AutomaticGeneration
 from dialogue_protocol import strict_object, validate as validate_dialogue
 from model_boundary import MAX_PROJECT_BUDGET, MODELS, Config, ModelError, MockProvider
@@ -149,7 +151,7 @@ class Receiver:
     def __init__(self, storage: ReceiverStorage, fingerprint: str, inbox: Inbox,
                  *, spec_store: Path = SPEC_DIRECTORY / "projects", model_config=DEFAULT_MODEL_CONFIG, provider=None, providers=None,
                  task_store: TaskStore | None = None, task_max_cost_micros: int = 1_000_000,
-                 draft_workflow=DEFAULT_DRAFT_WORKFLOW):
+                 draft_workflow=DEFAULT_DRAFT_WORKFLOW, dialogue_workflow=DEFAULT_DIALOGUE_WORKFLOW):
         self.storage = storage
         self.fingerprint = fingerprint
         self.message_store = inbox
@@ -158,7 +160,9 @@ class Receiver:
         self.automatic_generation = None
         self.dialogue = DialogueCoordinator(inbox, provider, providers=providers, config=model_config, spec_store=spec_store,
                                             task_store=task_store,
-                                            task_max_cost_micros=task_max_cost_micros, draft_workflow=draft_workflow)
+                                            task_max_cost_micros=task_max_cost_micros, draft_workflow=draft_workflow,
+                                            dialogue_workflow=dialogue_workflow,
+                                            checkpoint_path=storage.root / "dialogue-checkpoints.sqlite3")
         self.devices = storage.load_devices()
         self.lock = threading.Lock()
         self.code: tuple[str, datetime] | None = None
@@ -969,6 +973,7 @@ def console(server: ReceiverServer) -> None:
     status = {"state": "listening", "address": f"https://{host}:{port}",
               "serverCertificateFingerprint": receiver.fingerprint,
               "draftWorkflow": receiver.dialogue.draft_workflow.implementation,
+              "dialogueWorkflow": receiver.dialogue.dialogue_workflow,
               "generationWorkflow": receiver.automatic_generation.patch_workflow.implementation}
     display(status)
     for line in sys.stdin:
@@ -1033,6 +1038,7 @@ def running_receiver(bind: str, port: int, *, model_provider: str = DEFAULT_MODE
                      model_budget_nano_usd: int | None = None, generation_task_store: Path = DEFAULT_TASK_STORE,
                      generation_max_cost_micros: int = 1_000_000, host_update_apk: Path | None = None,
                      draft_workflow: str = DEFAULT_DRAFT_WORKFLOW,
+                     dialogue_workflow: str = DEFAULT_DIALOGUE_WORKFLOW,
                      generation_workflow: str = DEFAULT_GENERATION_WORKFLOW):
     patch_workflow = PatchWorkflow(generation_workflow)
     host_update = HostUpdate.load(host_update_apk) if host_update_apk is not None else None
@@ -1052,7 +1058,8 @@ def running_receiver(bind: str, port: int, *, model_provider: str = DEFAULT_MODE
             Receiver(storage, fingerprint, Inbox(database), model_config=config, provider=provider,
                      providers=providers,
                      task_store=TaskStore(generation_task_store, project_max_cost_micros=generation_max_cost_micros),
-                     task_max_cost_micros=generation_max_cost_micros, draft_workflow=draft_workflow),
+                     task_max_cost_micros=generation_max_cost_micros, draft_workflow=draft_workflow,
+                     dialogue_workflow=dialogue_workflow),
             host_update,
         ) as server:
             server.receiver.dialogue.start()
@@ -1085,6 +1092,8 @@ def main() -> int:
     parser.add_argument("--model-budget-nano-usd", type=int, help="cumulative budget per project (required for real models)")
     parser.add_argument("--draft-workflow", choices=DRAFT_WORKFLOWS, default=DEFAULT_DRAFT_WORKFLOW,
                         help="desktop dialogue draft workflow (default: %(default)s)")
+    parser.add_argument("--dialogue-workflow", choices=DIALOGUE_WORKFLOWS, default=DEFAULT_DIALOGUE_WORKFLOW,
+                        help="desktop dialogue orchestration (default: %(default)s)")
     parser.add_argument("--generation-workflow", choices=GENERATION_WORKFLOWS, default=DEFAULT_GENERATION_WORKFLOW,
                         help="desktop initial and repair patch workflow (default: %(default)s)")
     parser.add_argument("--generation-task-store", type=Path, default=DEFAULT_TASK_STORE,
@@ -1104,6 +1113,7 @@ def main() -> int:
                               generation_task_store=args.generation_task_store,
                               generation_max_cost_micros=args.generation_max_cost_micros,
                               host_update_apk=args.host_update_apk, draft_workflow=args.draft_workflow,
+                              dialogue_workflow=args.dialogue_workflow,
                               generation_workflow=args.generation_workflow) as server:
             try:
                 console(server)
@@ -1113,7 +1123,7 @@ def main() -> int:
         return 0
     except ModelError as error:
         print(f"receiver: {error.code}", file=sys.stderr)
-    except (DraftWorkflowError, PatchWorkflowError) as error:
+    except (DraftWorkflowError, DialogueGraphError, PatchWorkflowError) as error:
         print(f"receiver: {error}. Install scripts/requirements-desktop-console.txt.", file=sys.stderr)
     except StorageError as error:
         print(f"receiver: {error}", file=sys.stderr)

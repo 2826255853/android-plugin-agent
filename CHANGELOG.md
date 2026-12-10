@@ -2,6 +2,12 @@
 
 ## 2026-12-10
 
+- **变更：**完成 [LangChain 阶段 4 图接管对话](LangChain接入方案.md#阶段-4-图接管对话回归)。接收服务、桌面控制台和局域网脚本可选择 `langgraph`。新会话固定编排类型及 `dialogue-v1` 版本，使用本地 SQLite 检查点等待和恢复；服务切换后仍按会话原绑定继续。锁定 LangGraph 与 SQLite checkpointer 依赖，增加图回归并更新控制台、便携包说明和接入方案。
+- **原因/影响：**对话草案推进和等待由 StateGraph 管理，既有协议校验、模型预算结算和规格确认沿用领域服务。默认仍是 `legacy`，可逐步验收或回退。
+- **验证：**Python 3.12 `py_compile`、`verify-langchain-dialogue.py`、`verify-langchain-draft.py`、B.2/B.3/B.5/B.6/B.7、C.2、Windows 便携包依赖安装及 `pip check`、解压包图回归、接收服务 `dialogueWorkflow` 状态冒烟、Android `:app:assembleDebug` 和 `git diff --check` 通过。未运行真实模型或模拟器验收。
+
+## 2026-12-10
+
 - **变更** 完成 [LangChain 阶段 3 生成与修复](LangChain接入方案.md#阶段-3-生成与修复)。手机确认后的自动制作、控制台手动隔离构建及生成 CLI 可使用同一补丁链。更新控制台与便携包说明，并同步 [Android 验证记录](android-app/验证记录.md)。
 - **原因/影响** 默认使用 `legacy`，可独立选择 `langchain`。两种实现共用现有任务认领、预算预留、结算、补丁校验和候选包交付。修复越界路径被拒绝后仍参与失败记录校验的问题。
 - **验证** Python 3.12.10 的离线基线、草案和补丁链、A.2/A.3、B.6、C.2/C.3/C.5/C.6/C.7、D.2 桌面回归，以及 CLI 状态切换、Tk 入口检查、`pip check`、Android `:app:assembleDebug` 和 `git diff --check` 通过。手动生成 CLI 通过实际 QEMU 构建、测试与 Chromium 交互检查。API 37 模拟器通过手机确认、重复提交去重、一次 QEMU 构建失败与修复、定向发布、服务重启后发现候选包及确认导入。C.5/C.7 的独立 QEMU 和规格快照用例未传入其可选参数，本次隔离与确认由手动 CLI 和模拟器用例覆盖。未运行真实模型或真机验证。

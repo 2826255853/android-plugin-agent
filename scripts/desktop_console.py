@@ -28,6 +28,7 @@ from project_history import DEFAULT_SPEC_STORE, project_history, project_ids
 from task_runtime import DEFAULT_STORE, TaskStore
 from workflows.draft import DEFAULT_DRAFT_WORKFLOW, DRAFT_WORKFLOWS
 from workflows.patch import DEFAULT_GENERATION_WORKFLOW, GENERATION_WORKFLOWS
+from workflows.dialogue_graph import DEFAULT_DIALOGUE_WORKFLOW, DIALOGUE_WORKFLOWS
 
 SCRIPTS = Path(__file__).resolve().parent
 ROOT = SCRIPTS.parent
@@ -49,6 +50,7 @@ ERRORS = {
     "DELIVERY_DESTINATION_EXISTS": "目标文件已存在，请选择新的文件名",
     "MODEL_CONFIG_INVALID": "模型或项目预算无效",
     "DRAFT_WORKFLOW_DEPENDENCY_MISSING": "请先安装 scripts/requirements-desktop-console.txt 中的桌面依赖",
+    "DIALOGUE_GRAPH_DEPENDENCY_MISSING": "请先安装 scripts/requirements-desktop-console.txt 中的桌面依赖",
     "GENERATION_WORKFLOW_DEPENDENCY_MISSING": "请先安装 scripts/requirements-desktop-console.txt 中的桌面依赖",
 }
 DEVICE_STATUS = {"paired": "已配对", "expired": "已到期", "revoked": "已撤销"}
@@ -106,6 +108,7 @@ class DesktopConsole:
         self.port = tk.StringVar(value="8443")
         self.provider = tk.StringVar(value="mock")
         self.draft_workflow = tk.StringVar(value=DEFAULT_DRAFT_WORKFLOW)
+        self.dialogue_workflow = tk.StringVar(value=DEFAULT_DIALOGUE_WORKFLOW)
         self.generation_workflow = tk.StringVar(value=DEFAULT_GENERATION_WORKFLOW)
         self.budget = tk.StringVar()
         self.host_update_apk = tk.StringVar()
@@ -265,6 +268,7 @@ class DesktopConsole:
         row = self.bar(page)
         self.connection_controls.extend((
             self.field(row, "草案工作流", self.draft_workflow, 12, choices=DRAFT_WORKFLOWS, readonly=True),
+            self.field(row, "对话编排", self.dialogue_workflow, 12, choices=DIALOGUE_WORKFLOWS, readonly=True),
             self.field(row, "生成与修复工作流", self.generation_workflow, 12, choices=GENERATION_WORKFLOWS, readonly=True),
         ))
         row = self.bar(page)
@@ -413,10 +417,11 @@ class DesktopConsole:
             return
         apk = self.host_update_apk.get().strip()
         draft_workflow = self.draft_workflow.get()
+        dialogue_workflow = self.dialogue_workflow.get()
         generation_workflow = self.generation_workflow.get()
         self.submit("启动接收服务",
                     lambda: self.start_receiver(bind, port, provider, budget, Path(apk) if apk else None,
-                                                draft_workflow, generation_workflow),
+                                                draft_workflow, generation_workflow, dialogue_workflow),
                     self.started)
 
     def choose_host_update(self):
@@ -425,10 +430,12 @@ class DesktopConsole:
             self.host_update_apk.set(apk)
 
     def start_receiver(self, bind, port, provider, budget, host_update_apk, draft_workflow=DEFAULT_DRAFT_WORKFLOW,
-                       generation_workflow=DEFAULT_GENERATION_WORKFLOW):
+                       generation_workflow=DEFAULT_GENERATION_WORKFLOW,
+                       dialogue_workflow=DEFAULT_DIALOGUE_WORKFLOW):
         context = running_receiver(bind, port, model_provider=provider, model_budget_nano_usd=budget,
                                    generation_task_store=self.task_store, host_update_apk=host_update_apk,
-                                   draft_workflow=draft_workflow, generation_workflow=generation_workflow)
+                                   draft_workflow=draft_workflow, generation_workflow=generation_workflow,
+                                   dialogue_workflow=dialogue_workflow)
         self.server = context.__enter__()
         self.receiver_context = context
         return self.server.server_address, self.server.receiver.fingerprint

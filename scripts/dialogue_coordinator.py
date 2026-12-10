@@ -15,6 +15,8 @@ from message_protocol import MAX_REQUEST_BYTES, PROJECT_ID, ProtocolError
 from model_boundary import MAX_CLARIFICATIONS, MAX_OUTPUT_TOKENS, MOCK_MODEL, MODELS, Config, ModelBoundary, ModelError, MockProvider, RATES, Request
 from spec_workflow import SPEC_DIRECTORY, SpecError, load_json, next_version, save_confirmed, spec_json
 from workflows.draft import DEFAULT_DRAFT_WORKFLOW, DraftWorkflow
+from workflows.dialogue_graph import (DEFAULT_DIALOGUE_WORKFLOW, DIALOGUE_WORKFLOWS, DialogueGraph,
+                                      DialogueGraphError)
 
 
 def timestamp():
@@ -40,8 +42,13 @@ DEFAULT_MODEL_CONFIG = Config("mock", MOCK_MODEL, 25_000_000)
 
 class DialogueCoordinator:
     def __init__(self, inbox, provider=None, *, providers=None, config=DEFAULT_MODEL_CONFIG, spec_store=SPEC_DIRECTORY / "projects",
-                 task_store=None, task_max_cost_micros=1_000_000, draft_workflow=DEFAULT_DRAFT_WORKFLOW):
+                 task_store=None, task_max_cost_micros=1_000_000, draft_workflow=DEFAULT_DRAFT_WORKFLOW,
+                 dialogue_workflow=DEFAULT_DIALOGUE_WORKFLOW, checkpoint_path=None):
         self.draft_workflow = DraftWorkflow(draft_workflow)
+        if dialogue_workflow not in DIALOGUE_WORKFLOWS:
+            raise ValueError("DIALOGUE_WORKFLOW_INVALID")
+        self.dialogue_workflow = dialogue_workflow
+        self.graph = None
         self.database = inbox.database
         self.lock = inbox.database_lock
         self.changed = threading.Event()
@@ -62,6 +69,8 @@ class DialogueCoordinator:
                 message_id TEXT NOT NULL,
                 body_sha256 TEXT NOT NULL,
                 model_provider TEXT,
+                orchestration TEXT NOT NULL DEFAULT 'legacy',
+                graph_version TEXT,
                 state TEXT NOT NULL,
                 active INTEGER NOT NULL CHECK (active IN (0, 1)),
                 desktop_sequence INTEGER NOT NULL DEFAULT 0,
@@ -128,6 +137,10 @@ class DialogueCoordinator:
         session_columns = {row[1] for row in self.database.execute("PRAGMA table_info(dialogue_sessions)")}
         if "model_provider" not in session_columns:
             self.database.execute("ALTER TABLE dialogue_sessions ADD COLUMN model_provider TEXT")
+        if "orchestration" not in session_columns:
+            self.database.execute("ALTER TABLE dialogue_sessions ADD COLUMN orchestration TEXT NOT NULL DEFAULT 'legacy'")
+        if "graph_version" not in session_columns:
+            self.database.execute("ALTER TABLE dialogue_sessions ADD COLUMN graph_version TEXT")
         columns = {row[1] for row in self.database.execute("PRAGMA table_info(dialogue_confirmations)")}
         if "delivery_target" not in columns:
             self.database.execute("ALTER TABLE dialogue_confirmations ADD COLUMN delivery_target TEXT")
@@ -137,6 +150,21 @@ class DialogueCoordinator:
                                   "ON dialogue_model_calls(project_id, device_id, session_id)")
         self._recover()
         self._recover_confirmations()
+        graph_versions = {row[0] for row in self.database.execute(
+            "SELECT DISTINCT graph_version FROM dialogue_sessions WHERE orchestration = 'langgraph'")}
+        unsupported_active_versions = {row[0] for row in self.database.execute("""
+            SELECT DISTINCT graph_version FROM dialogue_sessions
+            WHERE orchestration = 'langgraph' AND active = 1 AND graph_version != ?
+        """, (DialogueGraph.VERSION,))}
+        if unsupported_active_versions:
+            raise DialogueGraphError("DIALOGUE_GRAPH_VERSION_UNSUPPORTED")
+        if self.dialogue_workflow == "langgraph" or DialogueGraph.VERSION in graph_versions:
+            if checkpoint_path is None:
+                raise ValueError("DIALOGUE_CHECKPOINT_PATH_REQUIRED")
+            try:
+                self.graph = DialogueGraph(self, checkpoint_path)
+            except ImportError as error:
+                raise DialogueGraphError("DIALOGUE_GRAPH_DEPENDENCY_MISSING") from error
         # An A.1 receipt can already be durable when the process stops before ingest.
         for message in inbox.dialogue_messages():
             self.ingest(message)
@@ -208,10 +236,12 @@ class DialogueCoordinator:
         with self.transaction():
             inserted = self.database.execute("""
                 INSERT INTO dialogue_sessions (
-                    device_id, project_id, session_id, message_id, body_sha256, model_provider, state, active
-                ) VALUES (?, ?, ?, ?, ?, ?, 'connected', 0)
+                    device_id, project_id, session_id, message_id, body_sha256, model_provider,
+                    orchestration, graph_version, state, active
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'connected', 0)
                 ON CONFLICT (device_id, message_id) DO NOTHING
-            """, (*key, message_id, message["body_sha256"], message["model_provider"] or self.config.provider))
+            """, (*key, message_id, message["body_sha256"], message["model_provider"] or self.config.provider,
+                  self.dialogue_workflow, self.graph.VERSION if self.dialogue_workflow == "langgraph" else None))
             if inserted.rowcount:
                 self._publish(key, "desktop.status", state="queued")
                 self._activate_next(device, project)
@@ -263,32 +293,59 @@ class DialogueCoordinator:
             self.changed.clear()
             while not self.stopped.is_set():
                 try:
-                    job = self._claim()
+                    job = self._claim(orchestration="legacy")
                     if job is None:
-                        break
-                    key, request = job
-                    if request is not None:
-                        self._call(key, request)
+                        if self.graph is None:
+                            break
+                        graph_key = self._next_graph_session()
+                        if graph_key is None:
+                            break
+                        self.graph.advance(graph_key)
+                    else:
+                        key, request = job
+                        if request is not None:
+                            self._call(key, request)
                 except (sqlite3.Error, ProtocolError):
                     # The next service start reconciles any committed claim without resending it.
                     print("dialogue: INTERNAL_ERROR", file=sys.stderr, flush=True)
                     break
 
-    def _claim(self):
+    def _next_graph_session(self):
+        if self.graph is None:
+            return None
+        with self.lock:
+            rows = self.database.execute("""
+                SELECT device_id, project_id, session_id, state, phone_sequence
+                FROM dialogue_sessions WHERE orchestration = 'langgraph' AND graph_version = ?
+                    AND state IN ('queued', 'waiting_for_user', 'result_ready', 'confirmed', 'cancelled', 'failed')
+                ORDER BY rowid
+            """, (DialogueGraph.VERSION,)).fetchall()
+        for row in rows:
+            key = tuple(row[:3])
+            if row["state"] == "queued" or self.graph.needs_resume(key, row["phone_sequence"], row["state"]):
+                return key
+        return None
+
+    def _claim(self, *, orchestration="legacy", key=None):
         with self.transaction():
-            row = self.database.execute("""
+            filters = "s.orchestration = ?"
+            params = [orchestration]
+            if key is not None:
+                filters += " AND s.device_id = ? AND s.project_id = ? AND s.session_id = ?"
+                params.extend(key)
+            row = self.database.execute(f"""
                 SELECT s.device_id, s.project_id, s.session_id, m.body, s.model_provider
                 FROM dialogue_sessions s
                 LEFT JOIN messages m ON m.device_id = s.device_id AND m.message_id = s.message_id
                     AND m.project_id = s.project_id AND m.body_sha256 = s.body_sha256
-                WHERE s.active = 1 AND s.state = 'queued'
+                WHERE s.active = 1 AND s.state = 'queued' AND {filters}
                     AND NOT EXISTS (
                         SELECT 1 FROM dialogue_model_calls c
                         WHERE c.device_id = s.device_id AND c.project_id = s.project_id
                             AND c.session_id = s.session_id AND c.status IN ('calling', 'dispatching')
                     )
                 ORDER BY s.rowid LIMIT 1
-            """).fetchone()
+            """, params).fetchone()
             if row is None:
                 return None
             key = tuple(row)[:3]
