@@ -42,6 +42,9 @@ class DialogueGraph:
         graph.add_edge("wait_for_event", "advance")
         self.app = graph.compile(checkpointer=self.checkpointer)
 
+    def close(self):
+        self.connection.close()
+
     @staticmethod
     def thread_id(key):
         stable_scope = "\0".join(key).encode("utf-8")

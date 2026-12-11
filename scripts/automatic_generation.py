@@ -14,6 +14,7 @@ from plugin_generation import GenerationPipeline
 from plugin_repair import RepairCoordinator
 from relay_model import RelayProvider
 from workflows.patch import PatchWorkflow
+from workflows.production_graph import ProductionGraph
 
 
 DEFAULT_RUNTIME = Path.home() / "AppData" / "Local" / "AndroidPluginAgent-C4"
@@ -22,7 +23,7 @@ DEFAULT_RUNTIME = Path.home() / "AppData" / "Local" / "AndroidPluginAgent-C4"
 class AutomaticGeneration:
     def __init__(self, store, model_config: Config, *, fingerprint: str, publish_delivery,
                  runtime: Path = DEFAULT_RUNTIME,
-                 poll_seconds: float = 1.0, patch_workflow: PatchWorkflow | None = None):
+                 poll_seconds: float = 1.0, patch_workflow: PatchWorkflow | None = None, workflow=None):
         self.store = store
         self.model_config = model_config
         self.fingerprint = fingerprint
@@ -30,6 +31,8 @@ class AutomaticGeneration:
         self.runtime = Path(runtime)
         self.poll_seconds = poll_seconds
         self.patch_workflow = patch_workflow if patch_workflow is not None else PatchWorkflow()
+        self.workflow = workflow or self.patch_workflow.implementation
+        self.orchestration = "langgraph" if self.workflow == "langgraph" else "legacy"
         self.stopped = threading.Event()
         self.wake = threading.Event()
         self.environment_unavailable = False
@@ -44,6 +47,11 @@ class AutomaticGeneration:
         self.worker.join()
 
     def _run(self, task_id: str):
+        task = self.store.inspect(task_id)
+        if task["orchestration"] == "langgraph" and task["status"] in {"built", "cancelled", "failed", "stopped"}:
+            result = ProductionGraph(self.store, fingerprint=self.fingerprint,
+                                     publish_delivery=self.publish_delivery).run(task_id)
+            return result.get("code") != "BUILD_IN_PROGRESS"
         qemu = self.runtime / "qemu-runtime" / "qemu-system-x86_64.exe"
         image = self.runtime / "image"
         try:
@@ -60,7 +68,10 @@ class AutomaticGeneration:
         coordinator = RepairCoordinator(self.store, self.model_config,
                                         providers[self.model_config.provider](), pipeline,
                                         patch_workflow=self.patch_workflow)
-        result = coordinator.run(task_id)
+        result = coordinator.run(task_id, orchestration=self.orchestration,
+                                 fingerprint=self.fingerprint, publish_delivery=self.publish_delivery)
+        if result.get("code") == "BUILD_IN_PROGRESS":
+            return False
         if not result.get("ok"):
             print(f"automatic generation {task_id}: {result.get('code', 'BUILD_FAILED')}", file=sys.stderr, flush=True)
         return True
@@ -69,6 +80,10 @@ class AutomaticGeneration:
         for target in self.store.pending_automatic_deliveries(self.fingerprint):
             if self.stopped.is_set():
                 break
+            if self.store.inspect(target["taskId"])["orchestration"] == "langgraph":
+                ProductionGraph(self.store, fingerprint=self.fingerprint,
+                                publish_delivery=self.publish_delivery).run(target["taskId"])
+                continue
             try:
                 self.publish_delivery({"deliveryVersion": 1, "type": "delivery.publish", **target})
             except DeliveryError as error:
@@ -79,7 +94,7 @@ class AutomaticGeneration:
         while not self.stopped.is_set():
             try:
                 self._publish_built()
-                tasks = self.store.ready_tasks()
+                tasks = self.store.resumable_graph_tasks() + self.store.ready_tasks()
                 if tasks and self._run(tasks[0]):
                     continue
             except Exception as error:

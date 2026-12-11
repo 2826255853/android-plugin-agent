@@ -35,7 +35,7 @@ from message_protocol import (
 )
 from dialogue_coordinator import DEFAULT_MODEL_CONFIG, DialogueCoordinator
 from workflows.draft import DEFAULT_DRAFT_WORKFLOW, DRAFT_WORKFLOWS, DraftWorkflowError
-from workflows.patch import DEFAULT_GENERATION_WORKFLOW, GENERATION_WORKFLOWS, PatchWorkflow, PatchWorkflowError
+from workflows.patch import DEFAULT_GENERATION_WORKFLOW, PRODUCTION_WORKFLOWS, PatchWorkflow, PatchWorkflowError
 from workflows.dialogue_graph import (DEFAULT_DIALOGUE_WORKFLOW, DIALOGUE_WORKFLOWS,
                                       DialogueGraphError)
 from automatic_generation import AutomaticGeneration
@@ -151,7 +151,8 @@ class Receiver:
     def __init__(self, storage: ReceiverStorage, fingerprint: str, inbox: Inbox,
                  *, spec_store: Path = SPEC_DIRECTORY / "projects", model_config=DEFAULT_MODEL_CONFIG, provider=None, providers=None,
                  task_store: TaskStore | None = None, task_max_cost_micros: int = 1_000_000,
-                 draft_workflow=DEFAULT_DRAFT_WORKFLOW, dialogue_workflow=DEFAULT_DIALOGUE_WORKFLOW):
+                 draft_workflow=DEFAULT_DRAFT_WORKFLOW, dialogue_workflow=DEFAULT_DIALOGUE_WORKFLOW,
+                 production_orchestration="legacy"):
         self.storage = storage
         self.fingerprint = fingerprint
         self.message_store = inbox
@@ -162,6 +163,7 @@ class Receiver:
                                             task_store=task_store,
                                             task_max_cost_micros=task_max_cost_micros, draft_workflow=draft_workflow,
                                             dialogue_workflow=dialogue_workflow,
+                                            production_orchestration=production_orchestration,
                                             checkpoint_path=storage.root / "dialogue-checkpoints.sqlite3")
         self.devices = storage.load_devices()
         self.lock = threading.Lock()
@@ -974,7 +976,7 @@ def console(server: ReceiverServer) -> None:
               "serverCertificateFingerprint": receiver.fingerprint,
               "draftWorkflow": receiver.dialogue.draft_workflow.implementation,
               "dialogueWorkflow": receiver.dialogue.dialogue_workflow,
-              "generationWorkflow": receiver.automatic_generation.patch_workflow.implementation}
+              "generationWorkflow": receiver.automatic_generation.workflow}
     display(status)
     for line in sys.stdin:
         words = line.split()
@@ -1040,7 +1042,15 @@ def running_receiver(bind: str, port: int, *, model_provider: str = DEFAULT_MODE
                      draft_workflow: str = DEFAULT_DRAFT_WORKFLOW,
                      dialogue_workflow: str = DEFAULT_DIALOGUE_WORKFLOW,
                      generation_workflow: str = DEFAULT_GENERATION_WORKFLOW):
-    patch_workflow = PatchWorkflow(generation_workflow)
+    if generation_workflow not in PRODUCTION_WORKFLOWS:
+        raise PatchWorkflowError("GENERATION_WORKFLOW_INVALID")
+    graph_enabled = generation_workflow == "langgraph"
+    patch_workflow = PatchWorkflow("langchain" if graph_enabled else generation_workflow)
+    if graph_enabled:
+        try:
+            from langgraph.checkpoint.sqlite import SqliteSaver
+        except ImportError as error:
+            raise PatchWorkflowError("GENERATION_WORKFLOW_DEPENDENCY_MISSING") from error
     host_update = HostUpdate.load(host_update_apk) if host_update_apk is not None else None
     budget = DEFAULT_MODEL_CONFIG.budget_nano_usd if model_budget_nano_usd is None else model_budget_nano_usd
     config = Config(model_provider, MODELS[model_provider], budget)
@@ -1059,7 +1069,8 @@ def running_receiver(bind: str, port: int, *, model_provider: str = DEFAULT_MODE
                      providers=providers,
                      task_store=TaskStore(generation_task_store, project_max_cost_micros=generation_max_cost_micros),
                      task_max_cost_micros=generation_max_cost_micros, draft_workflow=draft_workflow,
-                     dialogue_workflow=dialogue_workflow),
+                     dialogue_workflow=dialogue_workflow,
+                     production_orchestration="langgraph" if graph_enabled else "legacy"),
             host_update,
         ) as server:
             server.receiver.dialogue.start()
@@ -1068,7 +1079,7 @@ def running_receiver(bind: str, port: int, *, model_provider: str = DEFAULT_MODE
                 Config(config.provider, config.model, MAX_PROJECT_BUDGET),
                 fingerprint=server.receiver.fingerprint,
                 publish_delivery=server.receiver.publish_delivery,
-                patch_workflow=patch_workflow,
+                patch_workflow=patch_workflow, workflow=generation_workflow,
             )
             server.receiver.automatic_generation = automatic_generation
             automatic_generation.start()
@@ -1094,7 +1105,7 @@ def main() -> int:
                         help="desktop dialogue draft workflow (default: %(default)s)")
     parser.add_argument("--dialogue-workflow", choices=DIALOGUE_WORKFLOWS, default=DEFAULT_DIALOGUE_WORKFLOW,
                         help="desktop dialogue orchestration (default: %(default)s)")
-    parser.add_argument("--generation-workflow", choices=GENERATION_WORKFLOWS, default=DEFAULT_GENERATION_WORKFLOW,
+    parser.add_argument("--generation-workflow", choices=PRODUCTION_WORKFLOWS, default=DEFAULT_GENERATION_WORKFLOW,
                         help="desktop initial and repair patch workflow (default: %(default)s)")
     parser.add_argument("--generation-task-store", type=Path, default=DEFAULT_TASK_STORE,
                         help="persistent confirmed-spec task ledger")

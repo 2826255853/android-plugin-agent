@@ -93,6 +93,7 @@ class StageC2Tests(unittest.TestCase):
         credential = "6c09ad04-eb4c-4238-901a-d2517ce7ca48"
         with closing(sqlite3.connect(self.b6.path)) as database:
             coordinator = self.coordinator(database, self.tasks)
+            coordinator.production_orchestration = "langgraph"
             with patch.object(self.tasks, "bind_confirmed_spec", side_effect=OSError("injected interruption")):
                 with self.assertRaises(OSError):
                     coordinator.submit(event, source_fingerprint=fingerprint, credential_id=credential)
@@ -105,6 +106,8 @@ class StageC2Tests(unittest.TestCase):
                                credential_id="6525e6f2-0bba-40d4-a77c-bd4723850abf")
         with closing(sqlite3.connect(self.tasks.database)) as tasks_db:
             self.assertEqual(1, tasks_db.execute("SELECT count(*) FROM confirmation_tasks").fetchone()[0])
+            self.assertEqual([("langgraph", "production-v1")],
+                             tasks_db.execute("SELECT orchestration, graph_version FROM tasks").fetchall())
             self.assertEqual(
                 [(request_id, fingerprint, self.b6.key[0], credential)],
                 tasks_db.execute("SELECT request_id, source_fingerprint, device_id, credential_id "

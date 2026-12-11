@@ -27,7 +27,7 @@ from plugin_delivery import DeliveryError, export_artifact
 from project_history import DEFAULT_SPEC_STORE, project_history, project_ids
 from task_runtime import DEFAULT_STORE, TaskStore
 from workflows.draft import DEFAULT_DRAFT_WORKFLOW, DRAFT_WORKFLOWS
-from workflows.patch import DEFAULT_GENERATION_WORKFLOW, GENERATION_WORKFLOWS
+from workflows.patch import DEFAULT_GENERATION_WORKFLOW, PRODUCTION_WORKFLOWS
 from workflows.dialogue_graph import DEFAULT_DIALOGUE_WORKFLOW, DIALOGUE_WORKFLOWS
 
 SCRIPTS = Path(__file__).resolve().parent
@@ -269,7 +269,7 @@ class DesktopConsole:
         self.connection_controls.extend((
             self.field(row, "草案工作流", self.draft_workflow, 12, choices=DRAFT_WORKFLOWS, readonly=True),
             self.field(row, "对话编排", self.dialogue_workflow, 12, choices=DIALOGUE_WORKFLOWS, readonly=True),
-            self.field(row, "生成与修复工作流", self.generation_workflow, 12, choices=GENERATION_WORKFLOWS, readonly=True),
+            self.field(row, "生成与修复工作流", self.generation_workflow, 12, choices=PRODUCTION_WORKFLOWS, readonly=True),
         ))
         row = self.bar(page)
         self.copy_field(row, "电脑地址", self.endpoint, 25)

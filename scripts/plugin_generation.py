@@ -26,7 +26,7 @@ from task_runtime import DEFAULT_STORE, FILE_BYTES, TaskError, TaskStore, digest
 from model_boundary import Config, MAX_PROJECT_BUDGET, MODELS, MockProvider
 from openai_model import OpenAIProvider
 from relay_model import RelayProvider
-from workflows.patch import DEFAULT_GENERATION_WORKFLOW, GENERATION_WORKFLOWS, PatchWorkflow, PatchWorkflowError
+from workflows.patch import DEFAULT_GENERATION_WORKFLOW, PRODUCTION_WORKFLOWS, PatchWorkflow, PatchWorkflowError
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -457,8 +457,19 @@ document.addEventListener("DOMContentLoaded", () => setTimeout(() => {{
         results["preview"] = preview_result
         return results
 
+    def seed(self, task_id: str, spec: dict, *, resume: bool = False) -> None:
+        for name, content in sorted(generate_files(spec).items()):
+            read = self.store.tool(task_id, "read_file", {"path": name})
+            if not read["ok"] and read.get("code") != "FILE_NOT_FOUND":
+                self._unwrap(read)
+            previous = read["result"]["sha256"] if read["ok"] else None
+            if resume and previous == digest(content):
+                continue
+            self._unwrap(self.store.tool(task_id, "apply_patch", {
+                "path": name, "expectedSha256": previous, "content": content.decode("utf-8")}))
+
     def run(self, task_id: str, model_context: dict[str, Any] | None = None,
-            generate_initial=None) -> dict[str, Any]:
+            generate_initial=None, *, graph: bool = False) -> dict[str, Any]:
         stage = "generating"
         claimed = False
         state = self.store.inspect(task_id)
@@ -468,7 +479,7 @@ document.addEventListener("DOMContentLoaded", () => setTimeout(() => {{
                   "templateVersion": TEMPLATE_VERSION, "deliverable": False,
                   "executedGeneratedCode": False, "modelCalls": 0, "checks": []}
         try:
-            self._unwrap(self.store.claim_build(task_id))
+            self._unwrap(self.store.claim_build(task_id, graph=graph))
             claimed = True
             spec = self._unwrap(self.store.tool(task_id, "read_spec", {}))["result"]["spec"]
             report["templateVersion"] = TEMPLATES[_template_id(spec)][1]
@@ -479,15 +490,8 @@ document.addEventListener("DOMContentLoaded", () => setTimeout(() => {{
                 error = self.store._guard(db, task)
                 if error:
                     raise GenerationError(error, check="task_guard")
-            if not has_c3_revision:
-                files = generate_files(spec)
-                for name, content in sorted(files.items()):
-                    read = self.store.tool(task_id, "read_file", {"path": name})
-                    if not read["ok"] and read.get("code") != "FILE_NOT_FOUND":
-                        self._unwrap(read)
-                    previous = read["result"]["sha256"] if read["ok"] else None
-                    self._unwrap(self.store.tool(task_id, "apply_patch", {
-                        "path": name, "expectedSha256": previous, "content": content.decode("utf-8")}))
+            if not graph and not has_c3_revision:
+                self.seed(task_id, spec)
                 if _template_id(spec) == "generic" and generate_initial is not None:
                     generated = generate_initial(spec)
                     if not generated.get("ok"):
@@ -495,7 +499,8 @@ document.addEventListener("DOMContentLoaded", () => setTimeout(() => {{
                                               path=generated.get("path"), check=generated.get("check", "initial_generation"))
                     has_c3_revision = any(event["code"] == "PATCH_REVISION_COMMITTED"
                                           for event in self.store.inspect(task_id)["events"])
-            self._unwrap(self.store.transition(task_id, "validating"))
+            if not graph or self.store.inspect(task_id)["status"] != "validating":
+                self._unwrap(self.store.transition(task_id, "validating"))
             stage = "manifest"
             # Build from the actual bounded workspace snapshot, including any
             # unexpected files; do not validate only the generator's dictionary.
@@ -595,8 +600,8 @@ def main() -> int:
     run_parser.add_argument("--qemu", type=Path, required=True)
     run_parser.add_argument("--image", type=Path, required=True)
     run_parser.add_argument("--provider", choices=sorted(MODELS), default="mock")
-    run_parser.add_argument("--generation-workflow", choices=GENERATION_WORKFLOWS, default=DEFAULT_GENERATION_WORKFLOW,
-                            help="initial and repair patch workflow (default: %(default)s)")
+    run_parser.add_argument("--generation-workflow", choices=PRODUCTION_WORKFLOWS, default=DEFAULT_GENERATION_WORKFLOW,
+                            help="production workflow for unbound tasks (default: %(default)s)")
     commands.add_parser("export").add_argument("task_id")
     args = parser.parse_args()
     try:
@@ -604,13 +609,14 @@ def main() -> int:
         if args.command == "run":
             from plugin_repair import RepairCoordinator
 
-            patch_workflow = PatchWorkflow(args.generation_workflow)
+            preferred = "langgraph" if args.generation_workflow == "langgraph" else "legacy"
+            patch_workflow = PatchWorkflow("langchain" if preferred == "langgraph" else args.generation_workflow)
             isolation = SandboxConfig.load(args.qemu.resolve(), args.image.resolve())
             pipeline = GenerationPipeline(store, isolation, scratch=store.root / "isolation-runs")
             providers = {"mock": MockProvider, "openai": OpenAIProvider, "kakou": RelayProvider}
             config = Config(args.provider, MODELS[args.provider], MAX_PROJECT_BUDGET)
             result = RepairCoordinator(store, config, providers[args.provider](), pipeline,
-                                       patch_workflow=patch_workflow).run(args.task_id)
+                                       patch_workflow=patch_workflow).run(args.task_id, orchestration=preferred)
         else:
             result = {"ok": True, "taskId": args.task_id, "path": str(store.export_build(args.task_id)), "deliverable": False}
         print(json.dumps(result, ensure_ascii=False, indent=2))

@@ -43,7 +43,7 @@ DEFAULT_MODEL_CONFIG = Config("mock", MOCK_MODEL, 25_000_000)
 class DialogueCoordinator:
     def __init__(self, inbox, provider=None, *, providers=None, config=DEFAULT_MODEL_CONFIG, spec_store=SPEC_DIRECTORY / "projects",
                  task_store=None, task_max_cost_micros=1_000_000, draft_workflow=DEFAULT_DRAFT_WORKFLOW,
-                 dialogue_workflow=DEFAULT_DIALOGUE_WORKFLOW, checkpoint_path=None):
+                 dialogue_workflow=DEFAULT_DIALOGUE_WORKFLOW, checkpoint_path=None, production_orchestration="legacy"):
         self.draft_workflow = DraftWorkflow(draft_workflow)
         if dialogue_workflow not in DIALOGUE_WORKFLOWS:
             raise ValueError("DIALOGUE_WORKFLOW_INVALID")
@@ -60,6 +60,7 @@ class DialogueCoordinator:
         self.spec_store = spec_store
         self.task_store = task_store
         self.task_max_cost_micros = task_max_cost_micros
+        self.production_orchestration = production_orchestration
         self.database.executescript("""
             PRAGMA foreign_keys = ON;
             CREATE TABLE IF NOT EXISTS dialogue_sessions (
@@ -105,6 +106,7 @@ class DialogueCoordinator:
                 session_id TEXT NOT NULL,
                 payload TEXT NOT NULL,
                 delivery_target TEXT,
+                production_orchestration TEXT NOT NULL DEFAULT 'legacy',
                 finished INTEGER NOT NULL DEFAULT 0,
                 FOREIGN KEY (device_id, project_id, session_id)
                     REFERENCES dialogue_sessions(device_id, project_id, session_id)
@@ -144,6 +146,8 @@ class DialogueCoordinator:
         columns = {row[1] for row in self.database.execute("PRAGMA table_info(dialogue_confirmations)")}
         if "delivery_target" not in columns:
             self.database.execute("ALTER TABLE dialogue_confirmations ADD COLUMN delivery_target TEXT")
+        if "production_orchestration" not in columns:
+            self.database.execute("ALTER TABLE dialogue_confirmations ADD COLUMN production_orchestration TEXT NOT NULL DEFAULT 'legacy'")
         self._migrate_model_calls()
         with self.database:
             self.database.execute("CREATE INDEX IF NOT EXISTS dialogue_calls_project "
@@ -227,6 +231,8 @@ class DialogueCoordinator:
         self.changed.set()
         if self.worker.ident is not None:
             self.worker.join()
+        if self.graph is not None:
+            self.graph.close()
 
     def ingest(self, message):
         if message["message_type"] != "user.message":
@@ -639,9 +645,9 @@ class DialogueCoordinator:
                     }) if source_fingerprint is not None and credential_id is not None else None
                     confirmation = self.database.execute("""
                         INSERT INTO dialogue_confirmations
-                            (recovery_id, device_id, project_id, session_id, payload, delivery_target)
-                        VALUES (?, ?, ?, ?, ?, ?) RETURNING *
-                    """, (recovery_id, *key, encode(event), delivery_target)).fetchall()[0]
+                            (recovery_id, device_id, project_id, session_id, payload, delivery_target, production_orchestration)
+                        VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING *
+                    """, (recovery_id, *key, encode(event), delivery_target, self.production_orchestration)).fetchall()[0]
                 else:
                     self._record_submission(key, event)
                     state = "cancelled" if kind in {"phone.cancel", "phone.reject"} else "queued"
@@ -704,7 +710,7 @@ class DialogueCoordinator:
         with self.transaction():
             head = self._head(key, self._session(key))
             target = json.loads(row["delivery_target"]) if row["delivery_target"] else None
-            error = self._save_review(key, event, head, recovery_link, target)
+            error = self._save_review(key, event, head, recovery_link, target, row["production_orchestration"])
             self.database.execute("UPDATE dialogue_confirmations SET finished = 1 WHERE recovery_id = ?",
                                   (row["recovery_id"],))
         self._clean_confirmation(row, recovery_link)
@@ -721,7 +727,7 @@ class DialogueCoordinator:
             # The receipt is already durable. Startup can retry cleanup.
             print("dialogue: INTERNAL_ERROR", file=sys.stderr, flush=True)
 
-    def _save_review(self, key, event, head, recovery_link, delivery_target):
+    def _save_review(self, key, event, head, recovery_link, delivery_target, production_orchestration):
         version = event["specVersion"]
         try:
             validate(head)
@@ -759,7 +765,7 @@ class DialogueCoordinator:
             self.task_store.bind_confirmed_spec(
                 load_json(destination), confirmation_event_id=event["eventId"],
                 expected_sha256=saved_digest, max_cost_micros=self.task_max_cost_micros,
-                delivery_target=delivery_target,
+                delivery_target=delivery_target, orchestration=production_orchestration,
             )
         self._record_submission(key, event)
         self._publish(

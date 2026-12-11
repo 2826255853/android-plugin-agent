@@ -7,6 +7,7 @@ from workflows import invoke_reserved_model, langchain_step
 
 DEFAULT_GENERATION_WORKFLOW = "legacy"
 GENERATION_WORKFLOWS = (DEFAULT_GENERATION_WORKFLOW, "langchain")
+PRODUCTION_WORKFLOWS = (*GENERATION_WORKFLOWS, "langgraph")
 
 
 class PatchWorkflowError(RuntimeError):

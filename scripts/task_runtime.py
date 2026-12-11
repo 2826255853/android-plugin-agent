@@ -38,6 +38,7 @@ MODEL_CALLS = 32
 SECURITY_ERRORS = {"WORKSPACE_ESCAPE", "WORKSPACE_UNSAFE", "TASK_ID_MISMATCH", "TOOL_NOT_ALLOWED",
                    "PERMISSION_DENIED", "RESOURCE_HASH_MISMATCH", "PACKAGE_CORRUPT",
                    "PATCH_PATH_NOT_ALLOWED", "PATCH_CAPABILITY_NOT_ALLOWED"}
+GENERATION_GRAPH_VERSION = "production-v1"
 TASK_ID = re.compile(r"task-[0-9a-f]{32}")
 CODE = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
 PART = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
@@ -123,6 +124,12 @@ class TaskStore:
                     actual INTEGER, request_id TEXT, status TEXT NOT NULL DEFAULT 'reserved',
                     FOREIGN KEY(task_id) REFERENCES tasks(id)
                 );
+                CREATE TABLE IF NOT EXISTS graph_model_steps (
+                    task_id TEXT NOT NULL REFERENCES tasks(id), repair_round INTEGER NOT NULL,
+                    call_id TEXT NOT NULL UNIQUE REFERENCES model_calls(id),
+                    request_sha256 TEXT NOT NULL, candidate_json TEXT, error_code TEXT,
+                    PRIMARY KEY(task_id, repair_round)
+                );
                 CREATE TABLE IF NOT EXISTS patches (
                     seq INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, path TEXT NOT NULL,
                     before_sha256 TEXT, after_sha256 TEXT NOT NULL, before_content BLOB, after_content BLOB NOT NULL,
@@ -169,6 +176,7 @@ class TaskStore:
                     project_id TEXT PRIMARY KEY, max_cost_micros INTEGER NOT NULL
                 );
             """)
+            db.execute("BEGIN IMMEDIATE")
             db.execute("""INSERT OR IGNORE INTO project_model_budgets(project_id, max_cost_micros)
                 SELECT DISTINCT project_id, ? FROM tasks""", (self.project_max_cost_micros,))
             columns = {row[1] for row in db.execute("PRAGMA table_info(model_calls)")}
@@ -176,6 +184,12 @@ class TaskStore:
                 db.execute("ALTER TABLE model_calls ADD COLUMN request_id TEXT")
             if "status" not in columns:
                 db.execute("ALTER TABLE model_calls ADD COLUMN status TEXT NOT NULL DEFAULT 'reserved'")
+
+            task_columns = {row[1] for row in db.execute("PRAGMA table_info(tasks)")}
+            if "orchestration" not in task_columns:
+                db.execute("ALTER TABLE tasks ADD COLUMN orchestration TEXT")
+                db.execute("ALTER TABLE tasks ADD COLUMN graph_version TEXT")
+                db.execute("UPDATE tasks SET orchestration = 'legacy'")
 
     @contextmanager
     def _transaction(self) -> Iterator[sqlite3.Connection]:
@@ -271,8 +285,10 @@ class TaskStore:
     def bind_confirmed_spec(self, spec: dict[str, Any], *, confirmation_event_id: str,
                             expected_sha256: str, max_cost_micros: int,
                             max_duration_seconds: int = 600, max_repair_rounds: int = 3,
-                            max_tool_calls: int = 128, delivery_target: dict[str, str] | None = None) -> dict[str, Any]:
+                            max_tool_calls: int = 128, delivery_target: dict[str, str] | None = None,
+                            orchestration: str = "legacy") -> dict[str, Any]:
         """Idempotently bind one persisted confirmation event to its task snapshot."""
+        need(orchestration in {"legacy", "langgraph"}, "GENERATION_WORKFLOW_INVALID")
         need(isinstance(confirmation_event_id, str) and 1 <= len(confirmation_event_id) <= 128,
              "INVALID_CONFIRMATION_EVENT")
         payload = encoded(spec)
@@ -310,6 +326,7 @@ class TaskStore:
                     status, created_at, updated_at, limits_json) VALUES (?, ?, ?, ?, ?, 'ready', ?, ?, ?)""",
                            (task_id, project_id, version, expected_sha256, payload.decode("utf-8"),
                             now, now, encoded(limits).decode("utf-8")))
+                self._bind_orchestration(db, task_id, orchestration)
                 db.execute("""INSERT INTO confirmation_tasks(confirmation_event_id, project_id,
                     spec_version, spec_sha256, task_id) VALUES (?, ?, ?, ?, ?)""",
                            (confirmation_event_id, project_id, version, expected_sha256, task_id))
@@ -397,6 +414,7 @@ class TaskStore:
             return self._result(task, projectId=task["project_id"], specVersion=task["spec_version"],
                                 specSha256=task["spec_sha256"], limits=json.loads(task["limits_json"]),
                                 confirmationEventId=binding[0] if binding else None,
+                                orchestration=task["orchestration"], graphVersion=task["graph_version"],
                                 startedAt=task["started_at"], deadline=task["deadline"],
                                 finishedAt=task["finished_at"], elapsedSeconds=elapsed, patches=patches,
                                 spentMicros=task["spent_micros"], reservedMicros=task["reserved_micros"],
@@ -426,10 +444,32 @@ class TaskStore:
                               canRetry=build_retry_error(task, confirmed=True, stage=current_stage) is None)
             return result
 
-    def claim_build(self, task_id: str) -> dict[str, Any]:
+    @staticmethod
+    def _bind_orchestration(db, task_id, orchestration):
+        version = GENERATION_GRAPH_VERSION if orchestration == "langgraph" else None
+        db.execute("UPDATE tasks SET orchestration = ?, graph_version = ? WHERE id = ?",
+                   (orchestration, version, task_id))
+
+    def bind_orchestration(self, task_id: str, preferred: str) -> str:
+        need(preferred in {"legacy", "langgraph"}, "GENERATION_WORKFLOW_INVALID")
+        with self._transaction() as db:
+            task = self._task(db, task_id)
+            if task["orchestration"] is None:
+                # A standalone task can be claimed by either entry point before it starts.
+                preferred = preferred if task["status"] == "ready" else "legacy"
+                self._bind_orchestration(db, task_id, preferred)
+                return preferred
+            return task["orchestration"]
+
+    def claim_build(self, task_id: str, *, graph: bool = False) -> dict[str, Any]:
         """Claim one coordinator per task/round, including after process restart."""
         with self._transaction() as db:
             task = self._task(db, task_id)
+            owner = "langgraph" if graph else "legacy"
+            if task["orchestration"] is None and not graph:
+                self._bind_orchestration(db, task_id, owner)
+            elif task["orchestration"] != owner:
+                return self._result(task, "GENERATION_WORKFLOW_CONFLICT")
             if task["status"] == "ready":
                 error = self._start(db, task)
                 if error:
@@ -443,7 +483,7 @@ class TaskStore:
                 return self._result(task, "REPAIR_REQUIRED")
             claim = db.execute("SELECT repair_round FROM build_claims WHERE task_id = ?", (task_id,)).fetchone()
             if claim is not None and claim[0] == task["repair_rounds"]:
-                return self._result(task, "BUILD_IN_PROGRESS")
+                return self._result(task, None if graph else "BUILD_IN_PROGRESS")
             db.execute("INSERT OR REPLACE INTO build_claims(task_id, repair_round) VALUES (?, ?)",
                        (task_id, task["repair_rounds"]))
             self._event(db, task, "BUILD_CLAIMED", repairRound=task["repair_rounds"])
@@ -498,6 +538,18 @@ class TaskStore:
             return [row[0] for row in db.execute(
                 "SELECT id FROM tasks WHERE status = 'ready' ORDER BY created_at, id")]
 
+    def resumable_graph_tasks(self) -> list[str]:
+        with self._transaction() as db:
+            return [row[0] for row in db.execute("""
+                SELECT id FROM tasks WHERE orchestration = 'langgraph' AND (
+                    status IN ('generating', 'validating') OR EXISTS (
+                        SELECT 1 FROM graph_model_steps s JOIN model_calls c ON c.id = s.call_id
+                        WHERE s.task_id = tasks.id AND s.repair_round = tasks.repair_rounds
+                            AND c.status IN ('reserved', 'dispatched')
+                    )
+                ) ORDER BY created_at, id
+            """)]
+
     def retry_build(self, task_id: str) -> dict[str, Any]:
         """Queue a fresh attempt after an operator fixes a repeated build error."""
         with self._transaction() as db:
@@ -518,6 +570,7 @@ class TaskStore:
                 status, created_at, updated_at, limits_json) VALUES (?, ?, ?, ?, ?, 'ready', ?, ?, ?)""",
                        (successor, task["project_id"], task["spec_version"], task["spec_sha256"], task["spec_json"],
                         now, now, encoded(limits).decode("utf-8")))
+            self._bind_orchestration(db, successor, task["orchestration"] or "legacy")
             # The target references confirmation_tasks.task_id. Move both links atomically.
             db.execute("PRAGMA defer_foreign_keys = ON")
             db.execute("UPDATE confirmation_tasks SET task_id = ? WHERE task_id = ?", (successor, task_id))
@@ -527,7 +580,7 @@ class TaskStore:
                         confirmationEventId=binding[0])
             return self._result(retried)
 
-    def pending_automatic_deliveries(self, fingerprint: str) -> list[dict[str, Any]]:
+    def pending_automatic_deliveries(self, fingerprint: str, *, task_id: str | None = None) -> list[dict[str, Any]]:
         with self._transaction() as db:
             return [dict(row) for row in db.execute("""
                 SELECT a.request_id AS requestId, a.source_fingerprint AS sourceFingerprint,
@@ -537,10 +590,11 @@ class TaskStore:
                 FROM automatic_delivery_targets a JOIN tasks t ON t.id = a.task_id
                 JOIN builds b ON b.task_id = t.id AND b.repair_round = t.repair_rounds
                 WHERE a.source_fingerprint = ? AND a.failure_code IS NULL
+                    AND (? IS NULL OR a.task_id = ?)
                     AND t.status = 'built' AND b.package IS NOT NULL
                     AND NOT EXISTS (SELECT 1 FROM candidate_deliveries d WHERE d.request_id = a.request_id)
                 ORDER BY b.seq
-            """, (fingerprint,))]
+            """, (fingerprint, task_id, task_id))]
 
     def fail_automatic_delivery(self, request_id: str, code: str) -> None:
         with self._transaction() as db:
@@ -578,12 +632,12 @@ class TaskStore:
             for task_id in ids:
                 task = self._task(db, task_id)
                 self._guard(db, task)
-                if recover:
+                if recover and task["orchestration"] != "langgraph":
                     self._stop(db, task, "PROCESS_INTERRUPTED")
         return [self.inspect(task_id) for task_id in ids]
 
     def record_failure(self, task_id: str, stage: str, code: str, *, path: str | None = None,
-                       check: str | None = None) -> dict[str, Any]:
+                       check: str | None = None, stop: bool = False) -> dict[str, Any]:
         need(stage in {"generating", "validating", "manifest", "building", "testing"}
              and isinstance(code, str) and CODE.fullmatch(code), "INVALID_FAILURE")
         need(check is None or (isinstance(check, str) and re.fullmatch(r"[a-z0-9_]{1,64}", check)), "INVALID_FAILURE")
@@ -601,7 +655,7 @@ class TaskStore:
                         fingerprint=fp, repairRound=task["repair_rounds"], path=path, check=check)
             db.execute("UPDATE tasks SET last_error_fp = ?, last_error_round = ? WHERE id = ?",
                        (fp, task["repair_rounds"], task_id))
-            if code in SECURITY_ERRORS:
+            if stop or code in SECURITY_ERRORS:
                 self._stop(db, task, code)
             elif task["last_error_fp"] == fp and task["last_error_round"] == task["repair_rounds"] - 1:
                 self._stop(db, task, "REPEATED_ERROR")
@@ -625,7 +679,8 @@ class TaskStore:
             self._event(db, task, "REPAIR_STARTED", repairRound=task["repair_rounds"])
             return self._result(task)
 
-    def reserve_model_call(self, task_id: str, upper_cost_micros: int) -> dict[str, Any]:
+    def reserve_model_call(self, task_id: str, upper_cost_micros: int, *,
+                           graph_round: int | None = None, request_sha256: str | None = None) -> dict[str, Any]:
         """Reserve an enforced provider upper bound BEFORE dispatch, not an estimate."""
         need(integer(upper_cost_micros, 1, 10**12), "INVALID_COST")
         with self._transaction() as db:
@@ -635,6 +690,14 @@ class TaskStore:
                 return self._result(task, error)
             if task["last_error_round"] == task["repair_rounds"]:
                 return self._result(task, "REPAIR_REQUIRED")
+            if graph_round is not None:
+                need(task["orchestration"] == "langgraph" and task["repair_rounds"] == graph_round
+                     and request_sha256 is not None,
+                     "GENERATION_WORKFLOW_CONFLICT")
+                existing = db.execute("SELECT call_id FROM graph_model_steps WHERE task_id = ? AND repair_round = ?",
+                                      (task_id, graph_round)).fetchone()
+                if existing is not None:
+                    return self._result(task, callId=existing[0])
             if task["model_calls"] >= MODEL_CALLS:
                 self._stop(db, task, "MODEL_CALL_LIMIT")
                 return self._result(task, "MODEL_CALL_LIMIT")
@@ -653,12 +716,44 @@ class TaskStore:
             request_id = call_id.removeprefix("call-")
             db.execute("INSERT INTO model_calls(id, task_id, reserved, request_id) VALUES (?, ?, ?, ?)",
                        (call_id, task_id, upper_cost_micros, request_id))
+            if graph_round is not None:
+                db.execute("INSERT INTO graph_model_steps(task_id, repair_round, call_id, request_sha256) VALUES (?, ?, ?, ?)",
+                           (task_id, graph_round, call_id, request_sha256))
             db.execute("UPDATE tasks SET reserved_micros = reserved_micros + ?, model_calls = model_calls + 1 WHERE id = ?",
                        (upper_cost_micros, task_id))
             self._event(db, task, "MODEL_COST_RESERVED", callId=call_id, upperCostMicros=upper_cost_micros)
             return self._result(task, callId=call_id)
 
-    def settle_model_call(self, task_id: str, call_id: str, actual_cost_micros: int) -> dict[str, Any]:
+    def graph_model_step(self, task_id: str, repair_round: int) -> dict[str, Any] | None:
+        with self._transaction() as db:
+            row = db.execute("""SELECT s.*, c.status FROM graph_model_steps s
+                JOIN model_calls c ON c.id = s.call_id WHERE s.task_id = ? AND s.repair_round = ?""",
+                             (task_id, repair_round)).fetchone()
+            return dict(row) if row is not None else None
+
+    def dispatch_graph_call(self, task_id: str, call_id: str, *, request_sha256: str | None = None) -> dict[str, Any]:
+        with self._transaction() as db:
+            task = self._task(db, task_id)
+            call = db.execute("""SELECT c.status, c.reserved, s.request_sha256 FROM model_calls c
+                JOIN graph_model_steps s ON s.call_id = c.id WHERE c.id = ? AND c.task_id = ?""",
+                              (call_id, task_id)).fetchone()
+            need(call is not None and call["status"] == "reserved", "CALL_ALREADY_DISPATCHED")
+            error = self._guard(db, task)
+            if not error and request_sha256 != call["request_sha256"]:
+                error = "MODEL_RESERVATION_CONFIG_CHANGED"
+                self._stop(db, task, error)
+            if error:
+                db.execute("UPDATE model_calls SET status = 'abandoned' WHERE id = ?", (call_id,))
+                db.execute("UPDATE tasks SET reserved_micros = reserved_micros - ? WHERE id = ?",
+                           (call["reserved"], task_id))
+                self._event(db, task, "MODEL_RESERVATION_RELEASED", callId=call_id)
+                return self._result(task, error)
+            db.execute("UPDATE model_calls SET status = 'dispatched' WHERE id = ?", (call_id,))
+            self._event(db, task, "MODEL_CALL_DISPATCHED", callId=call_id)
+            return self._result(task)
+
+    def settle_model_call(self, task_id: str, call_id: str, actual_cost_micros: int, *,
+                          candidate_json: str | None = None, error_code: str | None = None) -> dict[str, Any]:
         # Late accounting must be retained after cancellation; it cannot resume work.
         need(integer(actual_cost_micros, 0, 10**12), "INVALID_COST")
         with self._transaction() as db:
@@ -669,6 +764,8 @@ class TaskStore:
                 need(call["actual"] == actual_cost_micros, "CALL_ALREADY_SETTLED")
                 return self._result(task)
             db.execute("UPDATE model_calls SET actual = ?, status = 'settled' WHERE id = ?", (actual_cost_micros, call_id))
+            db.execute("UPDATE graph_model_steps SET candidate_json = ?, error_code = ? WHERE call_id = ?",
+                       (candidate_json if task["status"] in ACTIVE else None, error_code, call_id))
             db.execute("UPDATE tasks SET reserved_micros = reserved_micros - ?, spent_micros = spent_micros + ? WHERE id = ?",
                        (call["reserved"], actual_cost_micros, task_id))
             self._event(db, task, "MODEL_COST_SETTLED", callId=call_id, actualCostMicros=actual_cost_micros)
@@ -694,7 +791,7 @@ class TaskStore:
             self._stop(db, task, code)
             return self._result(task)
 
-    def apply_patch_batch(self, task_id: str, patches: list[dict[str, Any]]) -> dict[str, Any]:
+    def apply_patch_batch(self, task_id: str, patches: list[dict[str, Any]], *, call_id: str | None = None) -> dict[str, Any]:
         """Apply a coordinator-validated patch set as one workspace revision."""
         need(isinstance(patches, list) and 1 <= len(patches) <= FILE_COUNT, "INVALID_PATCH_SET")
         with self._transaction() as db:
@@ -774,8 +871,13 @@ class TaskStore:
                                (task_id, relative, expected, after_sha256, before, content))
                     self._event(db, task, "FILE_PATCHED", path=relative, beforeSha256=expected,
                                 sha256=after_sha256, sizeBytes=len(content))
+                if call_id is not None:
+                    changed = db.execute("""UPDATE graph_model_steps SET candidate_json = NULL
+                        WHERE task_id = ? AND repair_round = ? AND call_id = ? AND candidate_json IS NOT NULL""",
+                                         (task_id, task["repair_rounds"], call_id))
+                    need(changed.rowcount == 1, "PATCH_CALL_MISMATCH")
                 self._event(db, task, "PATCH_REVISION_COMMITTED", patchCount=len(prepared),
-                            repairRound=task["repair_rounds"])
+                            repairRound=task["repair_rounds"], **({"callId": call_id} if call_id else {}))
             except BaseException:
                 for path, before in reversed(replaced):
                     if before is None:

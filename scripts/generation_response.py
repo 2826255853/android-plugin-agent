@@ -107,7 +107,7 @@ class GenerationPatchCoordinator:
     def __init__(self, store: TaskStore) -> None:
         self.store = store
 
-    def apply(self, task_id: str, raw_response: str | bytes) -> dict[str, Any]:
+    def apply(self, task_id: str, raw_response: str | bytes, *, call_id: str | None = None) -> dict[str, Any]:
         before = self.store.inspect(task_id)
         try:
             candidate = parse_response(raw_response)
@@ -127,7 +127,7 @@ class GenerationPatchCoordinator:
             result = self.store.apply_patch_batch(task_id, [
                 {"path": patch["path"], "expectedSha256": patch["expectedSha256"],
                  "content": patch["content"]} for patch in patches
-            ])
+            ], call_id=call_id)
             if not result["ok"]:
                 raise PatchError(result["code"], check="patch_commit")
             committed = self.store.inspect(task_id)

@@ -7,13 +7,13 @@ import threading
 from math import ceil
 from uuid import UUID
 
-from generation_response import GenerationPatchCoordinator
+from generation_response import GenerationPatchCoordinator, PatchError, validate_response
 from model_boundary import (
     DEVELOPMENT_PROMPT_VERSION, MAX_INPUT_BYTES, MAX_OUTPUT_TOKENS, RATES, Config,
     ModelBoundary, ModelError, Request,
 )
 from plugin_generation import GenerationPipeline, STATIC_CHECKS, _profile, _template_id, generate_files
-from task_runtime import TaskError, TaskStore
+from task_runtime import TaskError, TaskStore, digest, encoded
 from workflows.patch import PatchWorkflow
 
 
@@ -30,7 +30,20 @@ class RepairCoordinator:
         self.patch_coordinator = GenerationPatchCoordinator(store)
         self.patch_workflow = patch_workflow if patch_workflow is not None else PatchWorkflow()
 
-    def run(self, task_id: str) -> dict:
+    @property
+    def model_context(self):
+        return {"provider": self.config.provider, "modelVersion": self.config.model,
+                "promptVersion": DEVELOPMENT_PROMPT_VERSION}
+
+    def run(self, task_id: str, *, orchestration="legacy", fingerprint=None, publish_delivery=None) -> dict:
+        owner = self.store.bind_orchestration(task_id, orchestration)
+        if owner == "langgraph":
+            from workflows.production_graph import ProductionGraph
+
+            if self.patch_workflow.implementation != "langchain":
+                self.patch_workflow = PatchWorkflow("langchain")
+            return ProductionGraph(self.store, self, fingerprint=fingerprint,
+                                   publish_delivery=publish_delivery).run(task_id)
         while True:
             def generate_initial(spec):
                 if _template_id(spec) != "generic":
@@ -42,11 +55,7 @@ class RepairCoordinator:
                     return response
                 return self.patch_coordinator.apply(task_id, response["content"])
 
-            report = self.pipeline.run(task_id, model_context={
-                "provider": self.config.provider,
-                "modelVersion": self.config.model,
-                "promptVersion": DEVELOPMENT_PROMPT_VERSION,
-            }, generate_initial=generate_initial)
+            report = self.pipeline.run(task_id, model_context=self.model_context, generate_initial=generate_initial)
             if report.get("ok"):
                 return report
             task = self.store.inspect(task_id)
@@ -101,7 +110,7 @@ class RepairCoordinator:
             failure = {"stage": "generating", "code": applied["code"],
                        "path": applied.get("path"), "check": applied.get("check")}
 
-    def _request_patch(self, task_id: str, failure: dict) -> dict:
+    def _request_patch(self, task_id: str, failure: dict, *, graph_round: int | None = None) -> dict:
         read_spec = self.store.tool(task_id, "read_spec", {})
         if not read_spec["ok"]:
             return {"ok": False, "callId": None, "code": read_spec["code"]}
@@ -121,7 +130,12 @@ class RepairCoordinator:
             return {"ok": False, "callId": None, "code": "MODEL_CONFIG_INVALID"}
 
         reserve = ceil(RATES[self.config.provider].ceiling(self.output_tokens) / 1000)
-        reservation = self.store.reserve_model_call(task_id, reserve)
+        request_sha256 = None
+        if graph_round is not None:
+            request_sha256 = digest(encoded([self.config.provider, self.config.model, DEVELOPMENT_PROMPT_VERSION,
+                                              self.output_tokens, input_text]))
+        reservation = self.store.reserve_model_call(task_id, reserve, graph_round=graph_round,
+                                                    request_sha256=request_sha256)
         if not reservation["ok"]:
             return {"ok": False, "callId": None, "code": reservation["code"]}
         call_id = reservation["callId"]
@@ -145,6 +159,10 @@ class RepairCoordinator:
                     cancelled.set()
                     return
 
+        if graph_round is not None:
+            dispatched = self.store.dispatch_graph_call(task_id, call_id, request_sha256=request_sha256)
+            if not dispatched["ok"]:
+                return dispatched
         watcher = threading.Thread(target=watch_task, daemon=True)
         watcher.start()
         try:
@@ -162,11 +180,16 @@ class RepairCoordinator:
             return {"ok": False, "uncertain": True, "callId": call_id,
                     "code": receipt.error or "MODEL_USAGE_UNCERTAIN"}
         actual = ceil(receipt.charged_nano_usd / 1000)
-        settled = self.store.settle_model_call(task_id, call_id, actual)
+        error = receipt.error or ("MODEL_INVALID_OUTPUT" if result.candidate is None else None)
+        if graph_round is not None and error is None:
+            try:
+                validate_response(result.candidate, spec, set(names))
+            except PatchError as invalid:
+                error = invalid.code
+        content = json.dumps(result.candidate, ensure_ascii=False) if error is None else None
+        settled = self.store.settle_model_call(task_id, call_id, actual, candidate_json=content, error_code=error)
         if not settled["ok"]:
             return {"ok": False, "callId": call_id, "code": settled.get("code", "MODEL_SETTLEMENT_FAILED")}
-        if receipt.error:
-            return {"ok": False, "callId": call_id, "code": receipt.error}
-        if result.candidate is None:
-            return {"ok": False, "callId": call_id, "code": "MODEL_INVALID_OUTPUT"}
-        return {"ok": True, "callId": call_id, "content": json.dumps(result.candidate, ensure_ascii=False)}
+        if error:
+            return {"ok": False, "callId": call_id, "code": error}
+        return {"ok": True, "callId": call_id, "content": content}

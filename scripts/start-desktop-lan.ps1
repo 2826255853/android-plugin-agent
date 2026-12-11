@@ -6,7 +6,7 @@ param(
     [ValidateSet('legacy', 'langgraph')]
     [string]$DialogueWorkflow = 'legacy',
     [switch]$List,
-    [ValidateSet('legacy', 'langchain')]
+    [ValidateSet('legacy', 'langchain', 'langgraph')]
     [string]$GenerationWorkflow = 'legacy'
 )
 
