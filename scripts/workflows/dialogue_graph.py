@@ -5,10 +5,6 @@ import sqlite3
 from typing import TypedDict
 
 
-DEFAULT_DIALOGUE_WORKFLOW = "legacy"
-DIALOGUE_WORKFLOWS = (DEFAULT_DIALOGUE_WORKFLOW, "langgraph")
-
-
 class DialogueGraphError(RuntimeError):
     pass
 
@@ -16,6 +12,7 @@ class DialogueGraphError(RuntimeError):
 class DialogueState(TypedDict, total=False):
     key: tuple[str, str, str]
     state: str
+    active: bool
     desktop_sequence: int
     phone_sequence: int
 
@@ -58,7 +55,7 @@ class DialogueGraph:
         with self.coordinator.lock:
             session = self.coordinator._session(key)
         if session["state"] == "queued":
-            job = self.coordinator._claim(orchestration="langgraph", key=key)
+            job = self.coordinator._claim(key=key)
             if job is not None and job[1] is not None:
                 self.coordinator._call(*job)
         with self.coordinator.lock:
@@ -66,13 +63,14 @@ class DialogueGraph:
         return {
             "key": key,
             "state": session["state"],
+            "active": bool(session["active"]),
             "desktop_sequence": session["desktop_sequence"],
             "phone_sequence": session["phone_sequence"],
         }
 
     @staticmethod
     def _next_step(state):
-        if state["state"] == "queued":
+        if state["state"] == "queued" and state["active"]:
             return "advance"
         if state["state"] in {"waiting_for_user", "result_ready"}:
             return "wait"
@@ -91,14 +89,13 @@ class DialogueGraph:
         })
         return {"resumed_phone_sequence": event["phoneSequence"]}
 
-    def needs_resume(self, key, phone_sequence, state):
+    def needs_advance(self, key, phone_sequence, state):
         snapshot = self.app.get_state(self.config(key))
         interrupted = any(task.interrupts for task in snapshot.tasks)
-        if not interrupted:
-            return False
-        if state not in {"waiting_for_user", "result_ready"}:
-            return True
-        return phone_sequence > snapshot.values.get("phone_sequence", 0)
+        if interrupted:
+            return (state not in {"waiting_for_user", "result_ready"}
+                    or phone_sequence > snapshot.values.get("phone_sequence", 0))
+        return bool(snapshot.next) or state in {"waiting_for_user", "result_ready"}
 
     def advance(self, key):
         from langgraph.types import Command
@@ -111,7 +108,8 @@ class DialogueGraph:
             if interrupted:
                 with self.coordinator.lock:
                     session = self.coordinator._session(key)
-                self.app.invoke(Command(resume={"phoneSequence": session["phone_sequence"]}), config)
+                self.app.invoke(Command(resume={"phoneSequence": session["phone_sequence"]}), config,
+                                durability="sync")
             else:
-                self.app.invoke({"key": key}, config)
+                self.app.invoke(None if snapshot.next else {"key": key}, config, durability="sync")
 

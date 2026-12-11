@@ -26,7 +26,7 @@ from task_runtime import DEFAULT_STORE, FILE_BYTES, TaskError, TaskStore, digest
 from model_boundary import Config, MAX_PROJECT_BUDGET, MODELS, MockProvider
 from openai_model import OpenAIProvider
 from relay_model import RelayProvider
-from workflows.patch import DEFAULT_GENERATION_WORKFLOW, PRODUCTION_WORKFLOWS, PatchWorkflow, PatchWorkflowError
+from workflows.patch import PatchWorkflowError
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -469,7 +469,7 @@ document.addEventListener("DOMContentLoaded", () => setTimeout(() => {{
                 "path": name, "expectedSha256": previous, "content": content.decode("utf-8")}))
 
     def run(self, task_id: str, model_context: dict[str, Any] | None = None,
-            generate_initial=None, *, graph: bool = False) -> dict[str, Any]:
+            *, graph: bool = False) -> dict[str, Any]:
         stage = "generating"
         claimed = False
         state = self.store.inspect(task_id)
@@ -492,13 +492,6 @@ document.addEventListener("DOMContentLoaded", () => setTimeout(() => {{
                     raise GenerationError(error, check="task_guard")
             if not graph and not has_c3_revision:
                 self.seed(task_id, spec)
-                if _template_id(spec) == "generic" and generate_initial is not None:
-                    generated = generate_initial(spec)
-                    if not generated.get("ok"):
-                        raise GenerationError(generated.get("code", "MODEL_INVALID_OUTPUT"),
-                                              path=generated.get("path"), check=generated.get("check", "initial_generation"))
-                    has_c3_revision = any(event["code"] == "PATCH_REVISION_COMMITTED"
-                                          for event in self.store.inspect(task_id)["events"])
             if not graph or self.store.inspect(task_id)["status"] != "validating":
                 self._unwrap(self.store.transition(task_id, "validating"))
             stage = "manifest"
@@ -600,8 +593,6 @@ def main() -> int:
     run_parser.add_argument("--qemu", type=Path, required=True)
     run_parser.add_argument("--image", type=Path, required=True)
     run_parser.add_argument("--provider", choices=sorted(MODELS), default="mock")
-    run_parser.add_argument("--generation-workflow", choices=PRODUCTION_WORKFLOWS, default=DEFAULT_GENERATION_WORKFLOW,
-                            help="production workflow for unbound tasks (default: %(default)s)")
     commands.add_parser("export").add_argument("task_id")
     args = parser.parse_args()
     try:
@@ -609,14 +600,11 @@ def main() -> int:
         if args.command == "run":
             from plugin_repair import RepairCoordinator
 
-            preferred = "langgraph" if args.generation_workflow == "langgraph" else "legacy"
-            patch_workflow = PatchWorkflow("langchain" if preferred == "langgraph" else args.generation_workflow)
             isolation = SandboxConfig.load(args.qemu.resolve(), args.image.resolve())
             pipeline = GenerationPipeline(store, isolation, scratch=store.root / "isolation-runs")
             providers = {"mock": MockProvider, "openai": OpenAIProvider, "kakou": RelayProvider}
             config = Config(args.provider, MODELS[args.provider], MAX_PROJECT_BUDGET)
-            result = RepairCoordinator(store, config, providers[args.provider](), pipeline,
-                                       patch_workflow=patch_workflow).run(args.task_id, orchestration=preferred)
+            result = RepairCoordinator(store, config, providers[args.provider](), pipeline).run(args.task_id)
         else:
             result = {"ok": True, "taskId": args.task_id, "path": str(store.export_build(args.task_id)), "deliverable": False}
         print(json.dumps(result, ensure_ascii=False, indent=2))

@@ -138,8 +138,7 @@ sys.exit(desktop_receiver.main())
 class Console:
     def __init__(self, home: Path, address: str, port: int = 0, *,
                  interrupt: str | None = None, reply_fault: Path | None = None, spec_store: Path | None = None,
-                 model_budget: int | None = None, relay_usage: Path | None = None, task_store: Path | None = None,
-                 draft_workflow: str | None = None):
+                 model_budget: int | None = None, relay_usage: Path | None = None, task_store: Path | None = None):
         command = [sys.executable, SCRIPT]
         if interrupt:
             command = [sys.executable, "-c", INTERRUPT, SCRIPT.parent, interrupt]
@@ -155,8 +154,6 @@ class Console:
             command += ["--model-provider", "kakou"]
         if model_budget is not None:
             command += ["--model-budget-nano-usd", str(model_budget)]
-        if draft_workflow is not None:
-            command += ["--draft-workflow", draft_workflow]
         self.process = subprocess.Popen(
             command,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,

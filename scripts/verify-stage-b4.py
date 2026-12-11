@@ -213,6 +213,7 @@ class StageB4Tests(unittest.TestCase):
         with closing(sqlite3.connect(self.path)) as db:
             inbox = Inbox(db)
             coordinator = DialogueCoordinator(inbox, provider, spec_store=self.store)
+            self.addCleanup(coordinator.stop)
             key, _ = self.ingest(coordinator, inbox, MOCK_NOTES_REQUEST)
             coordinator._claim()
             with db:
@@ -223,9 +224,11 @@ class StageB4Tests(unittest.TestCase):
         with closing(sqlite3.connect(self.path)) as db:
             inbox = Inbox(db)
             recovered = DialogueCoordinator(inbox, provider, spec_store=self.store)
+            self.addCleanup(recovered.stop)
             history = self.page(recovered, key)
             self.assertEqual(history[-1]["code"], "MODEL_INVALID_OUTPUT")
             restarted = DialogueCoordinator(inbox, provider, spec_store=self.store)
+            self.addCleanup(restarted.stop)
             self.assertEqual(self.page(restarted, key), history)
             self.assertIsNone(restarted._claim())
             call = db.execute("SELECT candidate_json, charged_nano_usd FROM dialogue_model_calls").fetchone()
@@ -238,12 +241,14 @@ class StageB4Tests(unittest.TestCase):
         with closing(sqlite3.connect(self.path)) as db:
             inbox = Inbox(db)
             coordinator = DialogueCoordinator(inbox, provider, spec_store=self.store)
+            self.addCleanup(coordinator.stop)
             key, _ = self.ingest(coordinator, inbox, MOCK_NOTES_REQUEST)
             coordinator._claim()
             with db:
                 db.execute("UPDATE dialogue_model_calls SET status = 'completed', prompt_version = ?, candidate_json = ?",
                            ("spec-draft-v4", spec_json(legacy)))
             recovered = DialogueCoordinator(inbox, provider, spec_store=self.store)
+            self.addCleanup(recovered.stop)
             events = self.page(recovered, key)
             self.assertEqual(events[-1]["type"], "desktop.review")
             self.assertIn("电脑已通过规格结构和完整性检查", events[-1]["summary"])

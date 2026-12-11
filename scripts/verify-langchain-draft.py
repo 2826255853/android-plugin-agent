@@ -8,7 +8,7 @@ import sqlite3
 import unittest
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
@@ -61,8 +61,10 @@ class DraftPilotTests(unittest.TestCase):
             root = Path(directory)
             tasks = TaskStore(root / "tasks")
             inbox = Inbox(database)
-            coordinator = DialogueCoordinator(inbox, provider, spec_store=root / "specs", task_store=tasks,
-                                              draft_workflow=implementation)
+            baseline = (patch("workflows.draft.langchain_step", side_effect=lambda step, name: step)
+                        if implementation == "baseline" else nullcontext())
+            with baseline:
+                coordinator = DialogueCoordinator(inbox, provider, spec_store=root / "specs", task_store=tasks)
             database.executescript("""
                 CREATE TABLE test_settlements (request_id TEXT NOT NULL);
                 CREATE TRIGGER count_settlement AFTER UPDATE OF status ON dialogue_model_calls
@@ -79,7 +81,10 @@ class DraftPilotTests(unittest.TestCase):
                 coordinator.ingest(row)
                 duplicate, _ = inbox.save(message, timestamp(), oldest)
                 coordinator.ingest(duplicate)
-                yield coordinator, tasks
+                try:
+                    yield coordinator, tasks
+                finally:
+                    coordinator.stop()
 
     def events(self, coordinator):
         page = coordinator.pull(envelope(KEY, "dialogue.pull", after=0, limit=20))
@@ -219,47 +224,47 @@ class DraftPilotTests(unittest.TestCase):
             patch.object(RunnableLambda, "invoke", autospec=True, side_effect=RunnableLambda.invoke) as invoke,
         ):
             self.assertTrue(tracing_is_enabled())
-            legacy = self.review("legacy")
+            baseline = self.review("baseline")
             invoke.assert_not_called()
-            self.assertEqual(legacy, self.review("langchain"))
+            self.assertEqual(baseline, self.review("langchain"))
             self.assertEqual(["draft.prepare", "draft.invoke"] * 3, [call.args[0].name for call in invoke.call_args_list])
             trace.assert_not_called()
 
     def test_fault_parity(self):
         for fault in ("invalid", "timeout", "cancel"):
             with self.subTest(fault=fault):
-                self.assertEqual(self.model_fault("legacy", fault), self.model_fault("langchain", fault))
+                self.assertEqual(self.model_fault("baseline", fault), self.model_fault("langchain", fault))
 
-    def test_receiver_switch_after_process_exits_during_dispatch(self):
+    def test_receiver_restart_after_process_exits_during_dispatch(self):
         console = B3["Console"]
-        for initial, recovered in (("legacy", "langchain"), ("langchain", "legacy")):
-            with self.subTest(initial=initial), TemporaryDirectory(prefix="draft-pilot-restart-") as directory:
-                home = Path(directory)
-                args = {"task_store": home / "tasks"}
-                option = None if initial == "legacy" else initial
-                with console(home, "127.0.0.1", draft_workflow=option, interrupt="model", **args) as receiver:
-                    self.assertEqual(initial, receiver.command("status")["draftWorkflow"])
-                    paired = B3["pair"](receiver, KEY[0])
-                    message = B3["send"](paired, KEY[1])
-                    try:
-                        receiver.post("/v1/messages", message, paired["credential"])
-                    except (OSError, http.client.HTTPException):
-                        pass
-                    self.assertEqual(73, receiver.process.wait(timeout=10))
-                with console(home, "127.0.0.1", draft_workflow=recovered, **args) as receiver:
-                    self.assertEqual(recovered, receiver.command("status")["draftWorkflow"])
-                    receipt = receiver.post("/v1/messages", message, paired["credential"])
-                    self.assertEqual(200, receipt[0])
-                    self.assertEqual(receipt, receiver.post("/v1/messages", message, paired["credential"]))
-                    events = B3["pull"](receiver, B3["scope_of"](message), paired)["events"]
-                    self.assertEqual(["queued", "running", "MODEL_USAGE_UNCERTAIN"],
-                                     [event.get("state", event.get("code")) for event in events])
-                    ledger = receiver.command(f"model ledger {KEY[1]}")
-                    row, = ledger["calls"]
-                    self.assertEqual(("uncertain", RESERVE, 0, "MODEL_USAGE_UNCERTAIN"),
-                                     (row["status"], row["charged_nano_usd"], row["exact_charge"], row["error_code"]))
-                    self.assertEqual((RESERVE, 0), (ledger["charged_nano_usd"], ledger["reserved_nano_usd"]))
-                    receiver.stop(paired["credential"], B3["BODY"])
+        with TemporaryDirectory(prefix="draft-pilot-restart-") as directory:
+            home = Path(directory)
+            args = {"task_store": home / "tasks"}
+            with console(home, "127.0.0.1", interrupt="model", **args) as receiver:
+                status = receiver.command("status")
+                self.assertEqual(("langchain", "langgraph", "langgraph"),
+                                 (status["draftWorkflow"], status["dialogueWorkflow"], status["generationWorkflow"]))
+                paired = B3["pair"](receiver, KEY[0])
+                message = B3["send"](paired, KEY[1])
+                try:
+                    receiver.post("/v1/messages", message, paired["credential"])
+                except (OSError, http.client.HTTPException):
+                    pass
+                self.assertEqual(73, receiver.process.wait(timeout=10))
+            with console(home, "127.0.0.1", **args) as receiver:
+                self.assertEqual("langchain", receiver.command("status")["draftWorkflow"])
+                receipt = receiver.post("/v1/messages", message, paired["credential"])
+                self.assertEqual(200, receipt[0])
+                self.assertEqual(receipt, receiver.post("/v1/messages", message, paired["credential"]))
+                events = B3["pull"](receiver, B3["scope_of"](message), paired)["events"]
+                self.assertEqual(["queued", "running", "MODEL_USAGE_UNCERTAIN"],
+                                 [event.get("state", event.get("code")) for event in events])
+                ledger = receiver.command(f"model ledger {KEY[1]}")
+                row, = ledger["calls"]
+                self.assertEqual(("uncertain", RESERVE, 0, "MODEL_USAGE_UNCERTAIN"),
+                                 (row["status"], row["charged_nano_usd"], row["exact_charge"], row["error_code"]))
+                self.assertEqual((RESERVE, 0), (ledger["charged_nano_usd"], ledger["reserved_nano_usd"]))
+                receiver.stop(paired["credential"], B3["BODY"])
 
 
 if __name__ == "__main__":

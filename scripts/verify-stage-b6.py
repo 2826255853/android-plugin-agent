@@ -59,7 +59,7 @@ class StageB6Tests(unittest.TestCase):
         self.version = self.store / self.key[1] / "v1.json"
         with closing(sqlite3.connect(self.path)) as db:
             inbox = Inbox(db)
-            coordinator = DialogueCoordinator(inbox, spec_store=self.store)
+            coordinator = self.open(db)
             device, project, session = self.key
             message = dict(deviceId=device, projectId=project, messageId=session, createdAt=timestamp(),
                            body=MOCK_UNSUPPORTED_REQUEST, bodySha256=digest(MOCK_UNSUPPORTED_REQUEST),
@@ -70,7 +70,9 @@ class StageB6Tests(unittest.TestCase):
             self.review = self.head(coordinator)
 
     def open(self, db):
-        return DialogueCoordinator(Inbox(db), spec_store=self.store)
+        coordinator = DialogueCoordinator(Inbox(db), spec_store=self.store)
+        self.addCleanup(coordinator.stop)
+        return coordinator
 
     def head(self, coordinator):
         page = coordinator.pull(envelope(self.key, "dialogue.pull", after=0, limit=20))

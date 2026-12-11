@@ -285,10 +285,8 @@ class TaskStore:
     def bind_confirmed_spec(self, spec: dict[str, Any], *, confirmation_event_id: str,
                             expected_sha256: str, max_cost_micros: int,
                             max_duration_seconds: int = 600, max_repair_rounds: int = 3,
-                            max_tool_calls: int = 128, delivery_target: dict[str, str] | None = None,
-                            orchestration: str = "legacy") -> dict[str, Any]:
+                            max_tool_calls: int = 128, delivery_target: dict[str, str] | None = None) -> dict[str, Any]:
         """Idempotently bind one persisted confirmation event to its task snapshot."""
-        need(orchestration in {"legacy", "langgraph"}, "GENERATION_WORKFLOW_INVALID")
         need(isinstance(confirmation_event_id, str) and 1 <= len(confirmation_event_id) <= 128,
              "INVALID_CONFIRMATION_EVENT")
         payload = encoded(spec)
@@ -326,7 +324,7 @@ class TaskStore:
                     status, created_at, updated_at, limits_json) VALUES (?, ?, ?, ?, ?, 'ready', ?, ?, ?)""",
                            (task_id, project_id, version, expected_sha256, payload.decode("utf-8"),
                             now, now, encoded(limits).decode("utf-8")))
-                self._bind_orchestration(db, task_id, orchestration)
+                self._bind_production_graph(db, task_id)
                 db.execute("""INSERT INTO confirmation_tasks(confirmation_event_id, project_id,
                     spec_version, spec_sha256, task_id) VALUES (?, ?, ?, ?, ?)""",
                            (confirmation_event_id, project_id, version, expected_sha256, task_id))
@@ -445,30 +443,41 @@ class TaskStore:
             return result
 
     @staticmethod
-    def _bind_orchestration(db, task_id, orchestration):
-        version = GENERATION_GRAPH_VERSION if orchestration == "langgraph" else None
-        db.execute("UPDATE tasks SET orchestration = ?, graph_version = ? WHERE id = ?",
-                   (orchestration, version, task_id))
+    def _bind_production_graph(db, task_id, version=GENERATION_GRAPH_VERSION):
+        db.execute("UPDATE tasks SET orchestration = 'langgraph', graph_version = ? WHERE id = ?",
+                   (version, task_id))
 
-    def bind_orchestration(self, task_id: str, preferred: str) -> str:
-        need(preferred in {"legacy", "langgraph"}, "GENERATION_WORKFLOW_INVALID")
+    def handoff_production(self, task_id: str | None = None) -> None:
+        """Reconcile unfinished work after the phase 5 executors have exited."""
         with self._transaction() as db:
-            task = self._task(db, task_id)
-            if task["orchestration"] is None:
-                # A standalone task can be claimed by either entry point before it starts.
-                preferred = preferred if task["status"] == "ready" else "legacy"
-                self._bind_orchestration(db, task_id, preferred)
-                return preferred
-            return task["orchestration"]
+            tasks = db.execute("""
+                SELECT * FROM tasks t WHERE t.orchestration IS NOT 'langgraph'
+                    AND (? IS NULL OR t.id = ?)
+                    AND (t.status IN ('ready', 'generating', 'validating', 'built')
+                        OR EXISTS (SELECT 1 FROM model_calls c WHERE c.task_id = t.id AND c.status = 'reserved'))
+            """, (task_id, task_id)).fetchall()
+            for row in tasks:
+                task = dict(row)
+                for call in db.execute("SELECT id FROM model_calls WHERE task_id = ? AND status = 'reserved'",
+                                       (task["id"],)).fetchall():
+                    # The old ledger did not distinguish reservation from dispatch.
+                    self._mark_model_call_uncertain(db, task, call["id"], "MODEL_USAGE_UNCERTAIN")
+                if task["status"] in ACTIVE:
+                    self._stop(db, task, "PROCESS_INTERRUPTED")
+                elif task["status"] == "ready" or (task["status"] == "built" and db.execute("""
+                    SELECT 1 FROM automatic_delivery_targets a JOIN builds b
+                        ON b.task_id = a.task_id AND b.repair_round = ?
+                    WHERE a.task_id = ? AND a.failure_code IS NULL AND b.package IS NOT NULL
+                        AND NOT EXISTS (SELECT 1 FROM candidate_deliveries d WHERE d.request_id = a.request_id)
+                """, (task["repair_rounds"], task["id"])).fetchone()):
+                    self._bind_production_graph(db, task["id"])
+                    self._event(db, task, "PRODUCTION_GRAPH_BOUND", graphVersion=GENERATION_GRAPH_VERSION)
 
     def claim_build(self, task_id: str, *, graph: bool = False) -> dict[str, Any]:
         """Claim one coordinator per task/round, including after process restart."""
         with self._transaction() as db:
             task = self._task(db, task_id)
-            owner = "langgraph" if graph else "legacy"
-            if task["orchestration"] is None and not graph:
-                self._bind_orchestration(db, task_id, owner)
-            elif task["orchestration"] != owner:
+            if graph and task["orchestration"] != "langgraph":
                 return self._result(task, "GENERATION_WORKFLOW_CONFLICT")
             if task["status"] == "ready":
                 error = self._start(db, task)
@@ -570,7 +579,8 @@ class TaskStore:
                 status, created_at, updated_at, limits_json) VALUES (?, ?, ?, ?, ?, 'ready', ?, ?, ?)""",
                        (successor, task["project_id"], task["spec_version"], task["spec_sha256"], task["spec_json"],
                         now, now, encoded(limits).decode("utf-8")))
-            self._bind_orchestration(db, successor, task["orchestration"] or "legacy")
+            version = task["graph_version"] if task["orchestration"] == "langgraph" else GENERATION_GRAPH_VERSION
+            self._bind_production_graph(db, successor, version)
             # The target references confirmation_tasks.task_id. Move both links atomically.
             db.execute("PRAGMA defer_foreign_keys = ON")
             db.execute("UPDATE confirmation_tasks SET task_id = ? WHERE task_id = ?", (successor, task_id))
@@ -786,10 +796,14 @@ class TaskStore:
             need(call is not None, "CALL_NOT_FOUND")
             if call[0] == "settled":
                 return self._result(task, "CALL_ALREADY_SETTLED")
-            db.execute("UPDATE model_calls SET status = 'uncertain' WHERE id = ?", (call_id,))
-            self._event(db, task, "MODEL_CALL_UNCERTAIN", callId=call_id, errorCode=code)
-            self._stop(db, task, code)
+            if call[0] != "uncertain":
+                self._mark_model_call_uncertain(db, task, call_id, code)
             return self._result(task)
+
+    def _mark_model_call_uncertain(self, db, task, call_id, code):
+        db.execute("UPDATE model_calls SET status = 'uncertain' WHERE id = ?", (call_id,))
+        self._event(db, task, "MODEL_CALL_UNCERTAIN", callId=call_id, errorCode=code)
+        self._stop(db, task, code)
 
     def apply_patch_batch(self, task_id: str, patches: list[dict[str, Any]], *, call_id: str | None = None) -> dict[str, Any]:
         """Apply a coordinator-validated patch set as one workspace revision."""

@@ -1,11 +1,11 @@
-"""Compare generation and repair through the legacy and LangChain patch workflows."""
+"""Compare LangChain patch requests with the unwrapped model steps."""
 
 import json
 import os
 import runpy
 import sys
 import unittest
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 from dataclasses import replace
 from io import StringIO
 from math import ceil
@@ -24,7 +24,7 @@ from model_boundary import (
 from plugin_generation import GenerationPipeline, generate_files
 from plugin_repair import RepairCoordinator
 from task_runtime import TaskStore, digest
-from workflows.patch import GENERATION_WORKFLOWS, PatchWorkflow
+from workflows.patch import PatchWorkflow
 
 
 C6 = runpy.run_path(str(Path(__file__).with_name("verify-stage-c6.py")))
@@ -41,7 +41,7 @@ class RecordingProvider(MockProvider):
     def invoke(self, request, stop):
         task = self.store.inspect(self.task_id)
         call = next(call for call in task["modelCalls"] if call["request_id"] == request.request_id.hex)
-        assert call["status"] == "reserved"
+        assert call["status"] == "dispatched"
         self.requests.append(request)
         reply = super().invoke(request, stop)
         if not self.changes:
@@ -66,10 +66,12 @@ class PatchWorkflowTests(unittest.TestCase):
         def isolate(config, profile, files, **kwargs):
             return results.pop() if results else PASSED(config, profile, files, **kwargs)
 
-        with patch("plugin_generation.run_isolated", side_effect=isolate):
+        baseline = (patch("workflows.patch.langchain_step", side_effect=lambda step, name: step)
+                    if workflow == "baseline" else nullcontext())
+        with patch("plugin_generation.run_isolated", side_effect=isolate), baseline:
             return RepairCoordinator(
                 store, Config("mock", MOCK_MODEL, MAX_PROJECT_BUDGET), provider,
-                GenerationPipeline(store, SANDBOX), patch_workflow=PatchWorkflow(workflow),
+                GenerationPipeline(store, SANDBOX),
             ).run(task_id)
 
     def successful_repair(self, workflow):
@@ -104,70 +106,68 @@ class PatchWorkflowTests(unittest.TestCase):
             ran.append(runnable.name)
             return original_invoke(runnable, *args, **kwargs)
 
-        legacy = self.successful_repair("legacy")
+        baseline = self.successful_repair("baseline")
         with (
             patch.dict(os.environ, LANGCHAIN_TRACING_V2="true", LANGSMITH_TRACING="true"),
             patch.object(RunnableLambda, "invoke", observe),
             patch.object(LangChainTracer, "__init__") as trace,
         ):
-            self.assertEqual(legacy, self.successful_repair("langchain"))
+            self.assertEqual(baseline, self.successful_repair("langchain"))
             trace.assert_not_called()
         self.assertEqual(["patch.prepare", "patch.invoke"] * 2, ran)
 
     def test_invalid_paths_and_stale_hash_leave_workspace_at_baseline(self):
-        for workflow in GENERATION_WORKFLOWS:
-            cases = [
-                ({"path": "../escape.js"}, "PATCH_PATH_NOT_ALLOWED"),
-                ({"expectedSha256": "0" * 64}, "PATCH_CONFLICT"),
-            ]
-            for changes, code in cases:
-                with self.subTest(workflow=workflow, code=code):
-                    store, task_id, spec = self.create_task(max_repair_rounds=0)
-                    provider = RecordingProvider(store, task_id, changes)
-                    report = self.run_task(store, task_id, workflow, provider)
-                    state = store.inspect(task_id)
-                    self.assertFalse(report["ok"])
-                    self.assertEqual(code, report["code"])
-                    self.assertEqual("settled", state["modelCalls"][0]["status"])
-                    self.assertEqual(1, len(provider.requests))
-                    self.assertFalse(any(event["code"] == "PATCH_REVISION_COMMITTED" for event in state["events"]))
-                    root = store.workspaces / task_id
-                    self.assertFalse((root.parent / "escape.js").exists())
-                    self.assertEqual(generate_files(spec), {file.name: file.read_bytes() for file in root.iterdir()})
+        cases = [
+            ({"path": "../escape.js"}, "PATCH_PATH_NOT_ALLOWED"),
+            ({"expectedSha256": "0" * 64}, "PATCH_CONFLICT"),
+        ]
+        for changes, code in cases:
+            with self.subTest(code=code):
+                store, task_id, spec = self.create_task(max_repair_rounds=0)
+                provider = RecordingProvider(store, task_id, changes)
+                report = self.run_task(store, task_id, "langchain", provider)
+                state = store.inspect(task_id)
+                self.assertFalse(report["ok"])
+                self.assertEqual(code, report["code"])
+                self.assertEqual("settled", state["modelCalls"][0]["status"])
+                self.assertEqual(1, len(provider.requests))
+                self.assertFalse(any(event["code"] == "PATCH_REVISION_COMMITTED" for event in state["events"]))
+                root = store.workspaces / task_id
+                self.assertFalse((root.parent / "escape.js").exists())
+                self.assertEqual(generate_files(spec), {file.name: file.read_bytes() for file in root.iterdir()})
 
     def test_budget_refusal_precedes_dispatch(self):
         one_reservation = ceil(RATES["mock"].ceiling(MAX_OUTPUT_TOKENS) / 1000)
-        for workflow in GENERATION_WORKFLOWS:
-            for budget, fail_build, expected_calls, result_key in (
-                (1, False, 0, "code"),
-                (one_reservation, True, 1, "repairStopCode"),
-            ):
-                with self.subTest(workflow=workflow, expected_calls=expected_calls):
-                    store, task_id, _ = self.create_task(max_cost_micros=budget)
-                    provider = RecordingProvider(store, task_id)
-                    report = self.run_task(store, task_id, workflow, provider, fail_build_once=fail_build)
-                    state = store.inspect(task_id)
-                    self.assertFalse(report["ok"])
-                    self.assertEqual("COST_LIMIT", report[result_key])
-                    self.assertEqual("COST_LIMIT", state["stopCode"])
-                    self.assertEqual(expected_calls, len(provider.requests))
-                    self.assertEqual(["settled"] * expected_calls, [call["status"] for call in state["modelCalls"]])
-                    self.assertEqual(0, state["reservedMicros"])
+        for budget, fail_build, expected_calls in (
+            (1, False, 0),
+            (one_reservation, True, 1),
+        ):
+            with self.subTest(expected_calls=expected_calls):
+                store, task_id, _ = self.create_task(max_cost_micros=budget)
+                provider = RecordingProvider(store, task_id)
+                report = self.run_task(store, task_id, "langchain", provider, fail_build_once=fail_build)
+                state = store.inspect(task_id)
+                self.assertFalse(report["ok"])
+                self.assertEqual("COST_LIMIT", report["code"])
+                self.assertEqual("COST_LIMIT", state["stopCode"])
+                self.assertEqual(expected_calls, len(provider.requests))
+                self.assertEqual(["settled"] * expected_calls, [call["status"] for call in state["modelCalls"]])
+                self.assertEqual(0, state["reservedMicros"])
 
     def test_manual_cli_uses_workflow_with_an_existing_task(self):
         store, task_id, _ = self.create_task()
         args = ["plugin_generation.py", "--store", str(store.root), "run", task_id, "--qemu", "qemu.exe",
-                "--image", "image", "--generation-workflow", "langchain"]
+                "--image", "image"]
         output = StringIO()
         with (
             patch.object(sys, "argv", args),
             patch.object(plugin_generation.SandboxConfig, "load", return_value=SANDBOX),
             patch.object(plugin_generation, "run_isolated", side_effect=PASSED),
-            patch.object(plugin_generation, "PatchWorkflow", side_effect=PatchWorkflow) as workflow,
+            patch("plugin_repair.PatchWorkflow", side_effect=PatchWorkflow) as workflow,
             redirect_stdout(output),
         ):
             self.assertEqual(0, plugin_generation.main())
-        workflow.assert_called_once_with("langchain")
+        workflow.assert_called_once_with()
         report = json.loads(output.getvalue())
         self.assertEqual(1, report["modelCalls"])
         self.assertEqual(digest(store.export_build(task_id).read_bytes()), report["artifact"]["sha256"])

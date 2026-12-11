@@ -55,8 +55,10 @@ class StageB7Tests(unittest.TestCase):
         self.store = self.home / "projects"
 
     def open(self, db, provider=None, budget=25_000_000):
-        return DialogueCoordinator(Inbox(db), provider, config=Config("mock", MOCK_MODEL, budget),
-                                   spec_store=self.store)
+        coordinator = DialogueCoordinator(Inbox(db), provider, config=Config("mock", MOCK_MODEL, budget),
+                                          spec_store=self.store)
+        self.addCleanup(coordinator.stop)
+        return coordinator
 
     def ingest(self, coordinator, sequence=1, *, project="fixture-project", device="fixture-phone"):
         message = B3["send"]({"deviceId": device, "credentialId": str(uuid4())}, project, sequence)

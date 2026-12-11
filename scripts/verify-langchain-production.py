@@ -44,7 +44,7 @@ class CountedProvider(MockProvider):
         return super().invoke(request, stop)
 
 
-def run(store, task_id, *, fault=None, preferred="legacy", failed_builds=0, provider=None):
+def run(store, task_id, *, fault=None, failed_builds=0, provider=None):
     def publish(request):
         result = publish_candidate(store, request, lambda *_: D2["NOW"] + timedelta(days=2),
                                    clock=lambda: D2["NOW"])
@@ -73,7 +73,7 @@ def run(store, task_id, *, fault=None, preferred="legacy", failed_builds=0, prov
     with patch("plugin_generation.run_isolated", side_effect=isolate):
         return RepairCoordinator(store, Config("mock", MOCK_MODEL, MAX_PROJECT_BUDGET),
                                  provider or CountedProvider(store), GenerationPipeline(store, SANDBOX)).run(
-            task_id, orchestration=preferred, fingerprint=FINGERPRINT, publish_delivery=publish)
+            task_id, fingerprint=FINGERPRINT, publish_delivery=publish)
 
 
 class ProductionGraphTests(unittest.TestCase):
@@ -89,8 +89,8 @@ class ProductionGraphTests(unittest.TestCase):
                     "deviceId": D2["DEVICE"], "credentialId": D2["CREDENTIAL"]} if target else None
         params = {"confirmation_event_id": event_id, "expected_sha256": digest(encoded(spec)),
                   "max_cost_micros": max_cost, "delivery_target": delivery}
-        first = store.bind_confirmed_spec(spec, **params, orchestration="langgraph")
-        duplicate = store.bind_confirmed_spec(spec, **params, orchestration="legacy")
+        first = store.bind_confirmed_spec(spec, **params)
+        duplicate = store.bind_confirmed_spec(spec, **params)
         self.assertEqual(first["taskId"], duplicate["taskId"])
         self.assertEqual("langgraph", duplicate["orchestration"])
         self.assertEqual("production-v1", duplicate["graphVersion"])
@@ -108,6 +108,43 @@ class ProductionGraphTests(unittest.TestCase):
     def dispatches(self, store):
         path = store.root / "observed-dispatches.txt"
         return path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+
+    def test_legacy_handoff_retains_cost_and_publishes_original_snapshot_once(self):
+        for stage in ("ready", "running", "built", "published"):
+            with self.subTest(stage=stage):
+                store, task_id = self.make_task(generic=False)
+                if stage == "running":
+                    self.assertTrue(store.claim_build(task_id)["ok"])
+                    reserved = store.reserve_model_call(task_id, 1000)["callId"]
+                if stage == "built":
+                    with patch("plugin_generation.run_isolated", side_effect=D2["pass_isolation"]):
+                        self.assertTrue(GenerationPipeline(store, SANDBOX).run(task_id)["ok"])
+                if stage == "published":
+                    self.assertTrue(run(store, task_id)["ok"])
+                with store._transaction() as db:
+                    db.execute("UPDATE tasks SET orchestration = 'legacy', graph_version = NULL")
+                    request_id, = db.execute("SELECT request_id FROM automatic_delivery_targets").fetchone()
+
+                for _ in range(2):
+                    store = TaskStore(store.root)
+                    store.handoff_production()
+                    report = run(store, task_id)
+                    state = store.inspect(task_id)
+                    self.assertEqual([], self.dispatches(store))
+                    if stage == "running":
+                        self.assertEqual("MODEL_USAGE_UNCERTAIN", report["code"])
+                        self.assertEqual("legacy", state["orchestration"])
+                        self.assertEqual(1000, state["reservedMicros"])
+                        self.assertEqual([(reserved, "uncertain")],
+                                         [(call["id"], call["status"]) for call in state["modelCalls"]])
+                        self.assertEqual(1, sum(event["code"] == "MODEL_CALL_UNCERTAIN"
+                                                for event in state["events"]))
+                        self.assertEqual([], self.offered(store))
+                    else:
+                        self.assertTrue(report["ok"], report)
+                        self.assertEqual("legacy" if stage == "published" else "langgraph", state["orchestration"])
+                        self.assertEqual(1, len(state["builds"]))
+                        self.assertEqual([request_id], [row[0] for row in self.offered(store)])
 
     def test_restarts_before_and_after_business_commits(self):
         for window in ("reserve", "settle", "patch", "build", "publish"):
@@ -201,7 +238,7 @@ class ProductionGraphTests(unittest.TestCase):
         task_id = store.create(spec, max_cost_micros=100_000)["taskId"]
         output = StringIO()
         args = ["plugin_generation.py", "--store", str(store.root), "run", task_id,
-                "--qemu", "qemu.exe", "--image", "image", "--generation-workflow", "langgraph"]
+                "--qemu", "qemu.exe", "--image", "image"]
         with (patch.object(sys, "argv", args), patch.object(SandboxConfig, "load", return_value=SANDBOX),
               patch("plugin_generation.run_isolated", side_effect=D2["pass_isolation"]), redirect_stdout(output)):
             self.assertEqual(0, plugin_generation.main())

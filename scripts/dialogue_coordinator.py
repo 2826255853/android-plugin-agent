@@ -14,9 +14,8 @@ from dialogue_protocol import WINDOW, check_submission, check_transition, state_
 from message_protocol import MAX_REQUEST_BYTES, PROJECT_ID, ProtocolError
 from model_boundary import MAX_CLARIFICATIONS, MAX_OUTPUT_TOKENS, MOCK_MODEL, MODELS, Config, ModelBoundary, ModelError, MockProvider, RATES, Request
 from spec_workflow import SPEC_DIRECTORY, SpecError, load_json, next_version, save_confirmed, spec_json
-from workflows.draft import DEFAULT_DRAFT_WORKFLOW, DraftWorkflow
-from workflows.dialogue_graph import (DEFAULT_DIALOGUE_WORKFLOW, DIALOGUE_WORKFLOWS, DialogueGraph,
-                                      DialogueGraphError)
+from workflows.draft import DraftWorkflow
+from workflows.dialogue_graph import DialogueGraph, DialogueGraphError
 
 
 def timestamp():
@@ -42,13 +41,8 @@ DEFAULT_MODEL_CONFIG = Config("mock", MOCK_MODEL, 25_000_000)
 
 class DialogueCoordinator:
     def __init__(self, inbox, provider=None, *, providers=None, config=DEFAULT_MODEL_CONFIG, spec_store=SPEC_DIRECTORY / "projects",
-                 task_store=None, task_max_cost_micros=1_000_000, draft_workflow=DEFAULT_DRAFT_WORKFLOW,
-                 dialogue_workflow=DEFAULT_DIALOGUE_WORKFLOW, checkpoint_path=None, production_orchestration="legacy"):
-        self.draft_workflow = DraftWorkflow(draft_workflow)
-        if dialogue_workflow not in DIALOGUE_WORKFLOWS:
-            raise ValueError("DIALOGUE_WORKFLOW_INVALID")
-        self.dialogue_workflow = dialogue_workflow
-        self.graph = None
+                 task_store=None, task_max_cost_micros=1_000_000, checkpoint_path=None):
+        self.draft_workflow = DraftWorkflow()
         self.database = inbox.database
         self.lock = inbox.database_lock
         self.changed = threading.Event()
@@ -60,7 +54,6 @@ class DialogueCoordinator:
         self.spec_store = spec_store
         self.task_store = task_store
         self.task_max_cost_micros = task_max_cost_micros
-        self.production_orchestration = production_orchestration
         self.database.executescript("""
             PRAGMA foreign_keys = ON;
             CREATE TABLE IF NOT EXISTS dialogue_sessions (
@@ -152,26 +145,28 @@ class DialogueCoordinator:
         with self.database:
             self.database.execute("CREATE INDEX IF NOT EXISTS dialogue_calls_project "
                                   "ON dialogue_model_calls(project_id, device_id, session_id)")
-        self._recover()
-        self._recover_confirmations()
-        graph_versions = {row[0] for row in self.database.execute(
-            "SELECT DISTINCT graph_version FROM dialogue_sessions WHERE orchestration = 'langgraph'")}
-        unsupported_active_versions = {row[0] for row in self.database.execute("""
-            SELECT DISTINCT graph_version FROM dialogue_sessions
-            WHERE orchestration = 'langgraph' AND active = 1 AND graph_version != ?
-        """, (DialogueGraph.VERSION,))}
-        if unsupported_active_versions:
+        if self.database.execute("""
+            SELECT 1 FROM dialogue_sessions
+            WHERE orchestration = 'langgraph' AND state IN ('queued', 'running', 'waiting_for_user', 'result_ready')
+                AND graph_version IS NOT ? LIMIT 1
+        """, (DialogueGraph.VERSION,)).fetchone():
             raise DialogueGraphError("DIALOGUE_GRAPH_VERSION_UNSUPPORTED")
-        if self.dialogue_workflow == "langgraph" or DialogueGraph.VERSION in graph_versions:
-            if checkpoint_path is None:
-                raise ValueError("DIALOGUE_CHECKPOINT_PATH_REQUIRED")
-            try:
-                self.graph = DialogueGraph(self, checkpoint_path)
-            except ImportError as error:
-                raise DialogueGraphError("DIALOGUE_GRAPH_DEPENDENCY_MISSING") from error
-        # An A.1 receipt can already be durable when the process stops before ingest.
-        for message in inbox.dialogue_messages():
-            self.ingest(message)
+        if checkpoint_path is None:
+            database_path = self.database.execute("PRAGMA database_list").fetchone()[2]
+            checkpoint_path = database_path + ".dialogue-checkpoints.sqlite3" if database_path else ":memory:"
+        try:
+            self.graph = DialogueGraph(self, checkpoint_path)
+        except ImportError as error:
+            raise DialogueGraphError("DIALOGUE_GRAPH_DEPENDENCY_MISSING") from error
+        try:
+            self._recover()
+            self._recover_confirmations()
+            # An A.1 receipt can already be durable when the process stops before ingest.
+            for message in inbox.dialogue_messages():
+                self.ingest(message)
+        except BaseException:
+            self.graph.close()
+            raise
 
     def _migrate_model_calls(self):
         primary_key = self.database.execute("PRAGMA table_info(dialogue_model_calls)").fetchall()
@@ -231,8 +226,7 @@ class DialogueCoordinator:
         self.changed.set()
         if self.worker.ident is not None:
             self.worker.join()
-        if self.graph is not None:
-            self.graph.close()
+        self.graph.close()
 
     def ingest(self, message):
         if message["message_type"] != "user.message":
@@ -244,10 +238,10 @@ class DialogueCoordinator:
                 INSERT INTO dialogue_sessions (
                     device_id, project_id, session_id, message_id, body_sha256, model_provider,
                     orchestration, graph_version, state, active
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'connected', 0)
+                ) VALUES (?, ?, ?, ?, ?, ?, 'langgraph', ?, 'connected', 0)
                 ON CONFLICT (device_id, message_id) DO NOTHING
             """, (*key, message_id, message["body_sha256"], message["model_provider"] or self.config.provider,
-                  self.dialogue_workflow, self.graph.VERSION if self.dialogue_workflow == "langgraph" else None))
+                  self.graph.VERSION))
             if inserted.rowcount:
                 self._publish(key, "desktop.status", state="queued")
                 self._activate_next(device, project)
@@ -274,12 +268,12 @@ class DialogueCoordinator:
                 if session["state"] == "running":
                     self._publish(key, "desktop.error", code="MODEL_USAGE_UNCERTAIN")
 
-            legacy_calls = self.database.execute("""
+            committed_calls = self.database.execute("""
                 SELECT c.device_id, c.project_id, c.session_id, c.request_id, c.candidate_json, c.prompt_version
                 FROM dialogue_model_calls c JOIN dialogue_sessions s USING (device_id, project_id, session_id)
                 WHERE c.status = 'completed' AND c.candidate_json IS NOT NULL AND s.state = 'running'
             """).fetchall()
-            for row in legacy_calls:
+            for row in committed_calls:
                 key = tuple(row)[:3]
                 try:
                     candidate = strict_object(row["candidate_json"])
@@ -292,6 +286,21 @@ class DialogueCoordinator:
                     WHERE request_id = ?
                 """, ("failed" if error else "completed", error, row["request_id"]))
             self.database.execute("UPDATE dialogue_model_calls SET candidate_json = NULL WHERE candidate_json IS NOT NULL")
+            for row in self.database.execute("""
+                SELECT device_id, project_id, session_id FROM dialogue_sessions
+                WHERE orchestration = 'legacy' AND state = 'running'
+            """).fetchall():
+                # The old worker left no result that can be committed or replayed.
+                self._publish(tuple(row), "desktop.error", code="MODEL_RESULT_UNAVAILABLE")
+            # Preserve the existing event stream. The graph opens a wait from that stream on first wake.
+            self.database.execute("""
+                UPDATE dialogue_sessions SET orchestration = 'langgraph', graph_version = ?
+                WHERE orchestration = 'legacy' AND state IN ('queued', 'waiting_for_user', 'result_ready')
+            """, (self.graph.VERSION,))
+            self.database.execute("""
+                UPDATE dialogue_confirmations SET production_orchestration = 'langgraph'
+                WHERE finished = 0 AND production_orchestration = 'legacy'
+            """)
 
     def _work(self):
         while not self.stopped.is_set():
@@ -299,59 +308,46 @@ class DialogueCoordinator:
             self.changed.clear()
             while not self.stopped.is_set():
                 try:
-                    job = self._claim(orchestration="legacy")
-                    if job is None:
-                        if self.graph is None:
-                            break
-                        graph_key = self._next_graph_session()
-                        if graph_key is None:
-                            break
-                        self.graph.advance(graph_key)
-                    else:
-                        key, request = job
-                        if request is not None:
-                            self._call(key, request)
+                    graph_key = self._next_graph_session()
+                    if graph_key is None:
+                        break
+                    self.graph.advance(graph_key)
                 except (sqlite3.Error, ProtocolError):
                     # The next service start reconciles any committed claim without resending it.
                     print("dialogue: INTERNAL_ERROR", file=sys.stderr, flush=True)
                     break
 
     def _next_graph_session(self):
-        if self.graph is None:
-            return None
         with self.lock:
             rows = self.database.execute("""
                 SELECT device_id, project_id, session_id, state, phone_sequence
                 FROM dialogue_sessions WHERE orchestration = 'langgraph' AND graph_version = ?
-                    AND state IN ('queued', 'waiting_for_user', 'result_ready', 'confirmed', 'cancelled', 'failed')
+                    AND (active = 1 OR state IN ('confirmed', 'cancelled', 'failed'))
                 ORDER BY rowid
             """, (DialogueGraph.VERSION,)).fetchall()
         for row in rows:
             key = tuple(row[:3])
-            if row["state"] == "queued" or self.graph.needs_resume(key, row["phone_sequence"], row["state"]):
+            if row["state"] == "queued" or self.graph.needs_advance(key, row["phone_sequence"], row["state"]):
                 return key
         return None
 
-    def _claim(self, *, orchestration="legacy", key=None):
+    def _claim(self, *, key=None):
         with self.transaction():
-            filters = "s.orchestration = ?"
-            params = [orchestration]
-            if key is not None:
-                filters += " AND s.device_id = ? AND s.project_id = ? AND s.session_id = ?"
-                params.extend(key)
+            scope_filter = "" if key is None else "AND (s.device_id, s.project_id, s.session_id) = (?, ?, ?)"
             row = self.database.execute(f"""
                 SELECT s.device_id, s.project_id, s.session_id, m.body, s.model_provider
                 FROM dialogue_sessions s
                 LEFT JOIN messages m ON m.device_id = s.device_id AND m.message_id = s.message_id
                     AND m.project_id = s.project_id AND m.body_sha256 = s.body_sha256
-                WHERE s.active = 1 AND s.state = 'queued' AND {filters}
+                WHERE s.active = 1 AND s.state = 'queued' AND s.orchestration = 'langgraph' AND s.graph_version = ?
+                    {scope_filter}
                     AND NOT EXISTS (
                         SELECT 1 FROM dialogue_model_calls c
                         WHERE c.device_id = s.device_id AND c.project_id = s.project_id
                             AND c.session_id = s.session_id AND c.status IN ('calling', 'dispatching')
                     )
                 ORDER BY s.rowid LIMIT 1
-            """, params).fetchone()
+            """, (self.graph.VERSION, *(key or ()))).fetchone()
             if row is None:
                 return None
             key = tuple(row)[:3]
@@ -646,13 +642,17 @@ class DialogueCoordinator:
                     confirmation = self.database.execute("""
                         INSERT INTO dialogue_confirmations
                             (recovery_id, device_id, project_id, session_id, payload, delivery_target, production_orchestration)
-                        VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING *
-                    """, (recovery_id, *key, encode(event), delivery_target, self.production_orchestration)).fetchall()[0]
+                        VALUES (?, ?, ?, ?, ?, ?, 'langgraph') RETURNING *
+                    """, (recovery_id, *key, encode(event), delivery_target)).fetchall()[0]
                 else:
                     self._record_submission(key, event)
                     state = "cancelled" if kind in {"phone.cancel", "phone.reject"} else "queued"
                     self._publish(key, "desktop.status", state=state)
                     if kind == "phone.retry":
+                        self.database.execute("""
+                            UPDATE dialogue_sessions SET orchestration = 'langgraph', graph_version = ?
+                            WHERE device_id = ? AND project_id = ? AND session_id = ? AND orchestration = 'legacy'
+                        """, (self.graph.VERSION, *key))
                         self._activate_next(*key[:2])
             if kind == "phone.confirm":
                 error = self._finish_confirmation(confirmation)
@@ -710,7 +710,7 @@ class DialogueCoordinator:
         with self.transaction():
             head = self._head(key, self._session(key))
             target = json.loads(row["delivery_target"]) if row["delivery_target"] else None
-            error = self._save_review(key, event, head, recovery_link, target, row["production_orchestration"])
+            error = self._save_review(key, event, head, recovery_link, target)
             self.database.execute("UPDATE dialogue_confirmations SET finished = 1 WHERE recovery_id = ?",
                                   (row["recovery_id"],))
         self._clean_confirmation(row, recovery_link)
@@ -727,7 +727,7 @@ class DialogueCoordinator:
             # The receipt is already durable. Startup can retry cleanup.
             print("dialogue: INTERNAL_ERROR", file=sys.stderr, flush=True)
 
-    def _save_review(self, key, event, head, recovery_link, delivery_target, production_orchestration):
+    def _save_review(self, key, event, head, recovery_link, delivery_target):
         version = event["specVersion"]
         try:
             validate(head)
@@ -765,7 +765,7 @@ class DialogueCoordinator:
             self.task_store.bind_confirmed_spec(
                 load_json(destination), confirmation_event_id=event["eventId"],
                 expected_sha256=saved_digest, max_cost_micros=self.task_max_cost_micros,
-                delivery_target=delivery_target, orchestration=production_orchestration,
+                delivery_target=delivery_target,
             )
         self._record_submission(key, event)
         self._publish(

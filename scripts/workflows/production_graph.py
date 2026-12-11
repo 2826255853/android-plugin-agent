@@ -72,6 +72,11 @@ class ProductionGraph:
             if not acquired:
                 return {"ok": False, "taskId": task_id, "code": "BUILD_IN_PROGRESS", "deliverable": False}
             task = self.store.inspect(task_id)
+            if task["orchestration"] != "langgraph":
+                self.store.handoff_production(task_id)
+                task = self.store.inspect(task_id)
+                if task["orchestration"] != "langgraph" and task["status"] in TERMINAL:
+                    return self._result(task_id)
             if task["graphVersion"] != GENERATION_GRAPH_VERSION:
                 raise TaskError("GENERATION_GRAPH_VERSION_UNAVAILABLE")
             step = self.store.graph_model_step(task_id, task["repairRounds"])
