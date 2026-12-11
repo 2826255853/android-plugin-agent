@@ -2,3 +2,4 @@ __pycache__/
 *.pyc
 /desktop-tasks/
 /desktop-release/
+/.venv-desktop-console/
